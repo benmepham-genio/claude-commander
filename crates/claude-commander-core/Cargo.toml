@@ -135,6 +135,11 @@ nix = { version = "0.31", features = ["term", "poll", "fs", "user", "signal"] }
 # encoding and the pruned temp-file store are core's.
 image = "0.25"
 
+# `Authority` parsing for `[mcp] allowed_hosts` validation (`config/mcp.rs`),
+# the same parser rmcp applies to those entries. Already in the tree via
+# reqwest/axum/rmcp; keep this on the version they resolve.
+http = "1.4"
+
 # Conversation mode (TTS + STT): HTTP client for the OpenAI-compatible TTS/STT
 # endpoints (rustls to avoid an OpenSSL C dependency, consistent with the
 # pure-Rust lean; `multipart` for the STT audio upload).

@@ -177,6 +177,7 @@ fn server_chip_shows_the_port_when_listening() {
     let status = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     };
     assert_eq!(
         server_chip_label(Some(&status)),
@@ -191,6 +192,7 @@ fn server_chip_never_shows_the_token() {
     let status = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     };
     let label = server_chip_label(Some(&status)).unwrap();
     assert!(
@@ -230,6 +232,29 @@ fn a_failed_bind_reports_its_reason_in_the_status_bar() {
     assert!(msg.contains("Address already in use"), "{msg}");
 }
 
+/// MCP is optional: when it could not start beside a listening API, the server
+/// chip still shows the API, and a toast says why MCP is missing.
+#[test]
+fn an_mcp_failure_beside_a_listening_server_is_reported() {
+    let mut app = make_test_app();
+    let status = crate::EmbeddedServerStatus::Listening {
+        url: "http://127.0.0.1:7878".into(),
+        token: Some("sekret".into()),
+        mcp_failure: Some("[mcp] port must differ from [server] port (both are 7878)".into()),
+    };
+    assert_eq!(
+        server_chip_label(Some(&status)),
+        Some("\u{21c5} 7878".to_string())
+    );
+    app.set_embedded_server(status);
+    let (msg, _) = app
+        .ui_state
+        .status_message
+        .as_ref()
+        .expect("an MCP failure must say why somewhere");
+    assert!(msg.starts_with("MCP not started: [mcp] port"), "{msg}");
+}
+
 /// The chip must actually reach the screen — a label helper that nothing splices
 /// in would pass every test above. Also checks it does not cost the action
 /// buttons their place on an 80-column terminal, since the bar's left zone takes
@@ -254,6 +279,7 @@ async fn the_server_chip_is_drawn_on_the_status_bar() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     });
     terminal.draw(|f| app.render(f)).unwrap();
     let bar_with = status_bar_row(terminal.backend().buffer());
@@ -288,6 +314,7 @@ fn a_successful_bind_raises_no_toast() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     });
     assert!(app.ui_state.status_message.is_none());
 }
@@ -320,6 +347,7 @@ fn status_bar_chips_stay_legible_on_a_bar_the_same_colour_as_them() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: None,
+        mcp_failure: None,
     });
     app.ui_state.commander_running = true;
     let bar = app.theme.status_bar_bg;
@@ -1157,43 +1185,664 @@ fn server_tab_rejects_a_bad_bind_or_port_without_changing_config() {
     }
 }
 
-/// Submitting the `(set)` placeholder unchanged must leave the token alone
-/// rather than setting it to the literal placeholder text.
+/// The token row's editor opens empty (the row never shows the secret), so an
+/// empty submit leaves the token alone rather than clearing it.
 #[test]
-fn submitting_the_token_placeholder_leaves_the_token_alone() {
+fn an_empty_token_submit_leaves_the_token_alone() {
     let mut app = make_test_app();
     app.config.server.token = Some("sekret".into());
     persist_seeded_config(&app);
-    app.apply_settings_edit(ServerKey::Token, "(set)");
+    app.apply_settings_edit(ServerKey::Token, "");
+    assert_eq!(app.config.server.token.as_deref(), Some("sekret"));
+    app.apply_settings_edit(ServerKey::Token, "  ");
     assert_eq!(app.config.server.token.as_deref(), Some("sekret"));
 
-    // The not-set placeholder is equally inert. Read it off the row rather than
-    // hardcoding it, so this stays true if the wording changes.
-    app.config.server.token = None;
-    let rows = app.build_settings_rows(SettingsTab::Server);
-    let unset_placeholder = row_by_key(&rows, ServerKey::Token).text_value().to_string();
-    app.config.server.token = Some("sekret".into());
-    persist_seeded_config(&app);
-    app.apply_settings_edit(ServerKey::Token, &unset_placeholder);
-    assert_eq!(
-        app.config.server.token.as_deref(),
-        Some("sekret"),
-        "submitting the not-set placeholder must not clear a real token"
-    );
-
-    // An explicit empty value does clear it.
-    app.config.server.token = Some("sekret".into());
-    persist_seeded_config(&app);
-    app.apply_settings_edit(ServerKey::Token, "");
-    assert!(app.config.server.token.is_none());
-
-    // A token that happens to start with '(' is still settable — the
-    // placeholders are matched exactly, not by their leading paren.
+    // Every value typed is the token, whatever it looks like.
     app.apply_settings_edit(ServerKey::Token, "(unusual-but-legal");
     assert_eq!(
         app.config.server.token.as_deref(),
         Some("(unusual-but-legal")
     );
+}
+
+// --- Settings: Server tab, MCP section -----------------------------------
+
+#[test]
+fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
+    let mut app = make_test_app();
+    app.config.mcp.token = Some("mcp-sekret".into());
+    let rows = app.build_settings_rows(SettingsTab::Server);
+    let keys: Vec<SettingKey> = rows.iter().map(|r| r.key).collect();
+    for key in [
+        SettingKey::from(ToggleKey::McpEnabled),
+        ServerKey::McpBind.into(),
+        ServerKey::McpPort.into(),
+        ServerKey::McpAllowedHosts.into(),
+    ] {
+        assert!(keys.contains(&key), "{key:?} missing from {keys:?}");
+    }
+    // No row edits the MCP token: `ServerKey` has no variant for it.
+    for r in &rows {
+        assert!(
+            !r.text_value().contains("mcp-sekret"),
+            "MCP token leaked into the {:?} row",
+            r.key
+        );
+    }
+}
+
+#[test]
+fn mcp_settings_edits_round_trip_into_config() {
+    let mut app = make_test_app();
+    app.apply_bool_setting(ToggleKey::McpEnabled, true);
+    app.apply_settings_edit(ServerKey::McpBind, "0.0.0.0");
+    app.apply_settings_edit(ServerKey::McpPort, "9001");
+    app.apply_settings_edit(ServerKey::McpAllowedHosts, "localhost, cc.example.com");
+
+    assert!(app.config.mcp.enabled);
+    assert_eq!(app.config.mcp.bind.to_string(), "0.0.0.0");
+    assert_eq!(app.config.mcp.port, 9001);
+    assert_eq!(
+        app.config.mcp.allowed_hosts,
+        ["localhost", "cc.example.com"]
+    );
+
+    // An empty host list is enforced as the loopback default, so it renders
+    // as that default — a placeholder, whose editor opens empty, so
+    // submitting it unchanged keeps the list empty.
+    app.apply_settings_edit(ServerKey::McpAllowedHosts, "");
+    assert!(app.config.mcp.allowed_hosts.is_empty());
+    let row = app
+        .build_settings_rows(SettingsTab::Server)
+        .into_iter()
+        .find(|r| r.key == SettingKey::from(ServerKey::McpAllowedHosts))
+        .unwrap();
+    assert_eq!(row.text_value(), "(default: localhost, 127.0.0.1, ::1)");
+    assert!(row.placeholder);
+    app.apply_settings_edit(ServerKey::McpAllowedHosts, row.editor_initial_value());
+    assert!(app.config.mcp.allowed_hosts.is_empty());
+}
+
+/// Open the settings modal on `tab` with the `key` row selected and press
+/// Enter on it, returning what the text editor starts with.
+async fn open_settings_text_editor(
+    app: &mut App,
+    tab: SettingsTab,
+    key: impl Into<SettingKey>,
+) -> String {
+    use crate::app::SettingsState;
+    use crossterm::event::KeyCode;
+
+    // The modal applies edits to the service's config, so seed it with the
+    // caller's.
+    persist_seeded_config(app);
+    let key = key.into();
+    let rows = app.build_settings_rows(tab);
+    let selected_row = rows
+        .iter()
+        .position(|r| r.key == key)
+        .unwrap_or_else(|| panic!("no {key:?} row"));
+    app.ui_state.modal = Modal::Settings(SettingsState {
+        tab,
+        selected_row,
+        editing: None,
+        rows,
+        sections_state: Default::default(),
+        workspaces_state: Default::default(),
+        programs_state: Default::default(),
+        theme_scope: Default::default(),
+        search: None,
+    });
+    // The Programs helpers feed any settings tab; they only name their origin.
+    feed_programs_key(app, KeyCode::Enter).await;
+    match &app.ui_state.modal {
+        Modal::Settings(s) => match &s.editing {
+            Some(crate::app::SettingsEditing::TextInput { value }) => value.value().to_string(),
+            other => panic!("expected the text editor, got {other:?}"),
+        },
+        _ => panic!("expected a settings modal"),
+    }
+}
+
+/// Editing the MCP Allowed Hosts row while it shows the default placeholder
+/// must start from an empty editor, as `(none)` does: pre-filled with
+/// `(default: localhost, 127.0.0.1, ::1)`, typing a host after it saved the
+/// placeholder's fragments as hosts and locked out `localhost` and `::1`.
+#[tokio::test]
+async fn typing_a_host_over_the_allowed_hosts_default_saves_just_that_host() {
+    let mut app = make_test_app();
+    app.config.mcp.allowed_hosts.clear();
+    let initial =
+        open_settings_text_editor(&mut app, SettingsTab::Server, ServerKey::McpAllowedHosts).await;
+    assert_eq!(initial, "", "the placeholder must not pre-fill");
+    type_programs(&mut app, "cc.example.com").await;
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+
+    assert_eq!(app.config.mcp.allowed_hosts, ["cc.example.com"]);
+}
+
+/// The token row shows `(set)` in place of the secret. The editor must open
+/// empty on it, so typing a token saves exactly that token rather than
+/// `(set)abc123` — and submitting the empty editor leaves the token alone, since
+/// Enter on a row the operator merely opened must not wipe a credential every
+/// paired client holds.
+#[tokio::test]
+async fn typing_over_the_token_placeholder_saves_exactly_the_typed_token() {
+    let mut app = make_test_app();
+    app.config.server.token = Some("sekret".into());
+    let initial = open_settings_text_editor(&mut app, SettingsTab::Server, ServerKey::Token).await;
+    assert_eq!(initial, "", "the placeholder must not pre-fill");
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+    assert_eq!(app.config.server.token.as_deref(), Some("sekret"));
+
+    open_settings_text_editor(&mut app, SettingsTab::Server, ServerKey::Token).await;
+    type_programs(&mut app, "abc123").await;
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+    assert_eq!(app.config.server.token.as_deref(), Some("abc123"));
+}
+
+/// Whether a row shows a placeholder is the row's own property, set where the
+/// row is built — not guessed from the text. A real value that merely looks
+/// like a placeholder opens the editor pre-filled with itself, and submitting
+/// it unchanged keeps it.
+#[tokio::test]
+async fn a_real_value_shaped_like_a_placeholder_prefills_the_editor() {
+    let mut app = make_test_app();
+    for value in ["(default: friendly)", "(auto)", "(none)"] {
+        app.config.stt.prompt = Some(value.into());
+        let initial =
+            open_settings_text_editor(&mut app, SettingsTab::Voice, VoiceKey::SttPrompt).await;
+        assert_eq!(initial, value);
+        feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+        assert_eq!(app.config.stt.prompt.as_deref(), Some(value));
+        app.ui_state.modal = Modal::None;
+    }
+    // While unset, the same row shows `(none)` as a placeholder and opens empty.
+    app.config.stt.prompt = None;
+    let initial =
+        open_settings_text_editor(&mut app, SettingsTab::Voice, VoiceKey::SttPrompt).await;
+    assert_eq!(initial, "");
+}
+
+/// Only an empty value unsets an optional free-text row; its placeholder's
+/// spelling is an ordinary value. The editor opens empty over a placeholder, so
+/// matching the literal served nothing but wiping a real value shaped like it.
+#[test]
+fn placeholder_spellings_are_stored_as_values() {
+    let mut app = make_test_app();
+    let cases: [(SettingsTab, SettingKey, &str); 8] = [
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::WorktreesDir),
+            "(default)",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::ProjectsDir),
+            "(default)",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::Editor),
+            "(auto)",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::CommanderProgram),
+            "(default)",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::CommanderDir),
+            "(default)",
+        ),
+        (
+            SettingsTab::Voice,
+            SettingKey::from(VoiceKey::ConversationVoice),
+            "(default)",
+        ),
+        (
+            SettingsTab::Voice,
+            SettingKey::from(VoiceKey::SttLanguage),
+            "(auto)",
+        ),
+        (
+            SettingsTab::Voice,
+            SettingKey::from(VoiceKey::SttPrompt),
+            "(none)",
+        ),
+    ];
+    for (tab, key, literal) in cases {
+        app.apply_settings_edit(key, literal);
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.key == key)
+            .unwrap();
+        assert!(!row.placeholder, "{key:?}: {literal:?} must be stored");
+        assert_eq!(row.text_value(), literal, "{key:?}");
+        app.apply_settings_edit(key, "");
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.key == key)
+            .unwrap();
+        assert!(row.placeholder, "{key:?}: empty must unset");
+    }
+}
+
+/// A whitespace-only submission unsets an optional free-text row just as an
+/// empty one does: a path, program or prompt of blanks is never meant, and
+/// storing one would replace the default with nothing usable. The integer
+/// In Progress Limit row is held to the same rule.
+#[test]
+fn blank_values_unset_optional_rows() {
+    let mut app = make_test_app();
+    let cases: [(SettingsTab, SettingKey, &str); 9] = [
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::WorktreesDir),
+            "/w",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::ProjectsDir),
+            "/p",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::Editor),
+            "vim",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::CommanderProgram),
+            "claude",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::CommanderDir),
+            "/c",
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::InProgressLimit),
+            "3",
+        ),
+        (
+            SettingsTab::Voice,
+            SettingKey::from(VoiceKey::ConversationVoice),
+            "alloy",
+        ),
+        (
+            SettingsTab::Voice,
+            SettingKey::from(VoiceKey::SttLanguage),
+            "en",
+        ),
+        (
+            SettingsTab::Voice,
+            SettingKey::from(VoiceKey::SttPrompt),
+            "words",
+        ),
+    ];
+    for (tab, key, value) in cases {
+        app.apply_settings_edit(key, value);
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.key == key)
+            .unwrap();
+        assert!(!row.placeholder, "{key:?}: {value:?} must be stored");
+        app.apply_settings_edit(key, "  \t ");
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.key == key)
+            .unwrap();
+        assert!(row.placeholder, "{key:?}: blanks must unset");
+    }
+}
+
+/// The TTS Voice row is an optional value: unset, it shows `(default)` as a
+/// placeholder, so typing a voice saves exactly that voice rather than
+/// `(default)` with the voice appended.
+#[tokio::test]
+async fn typing_over_the_voice_placeholder_saves_exactly_the_typed_voice() {
+    let mut app = make_test_app();
+    app.config.conversation.voice = None;
+    let initial =
+        open_settings_text_editor(&mut app, SettingsTab::Voice, VoiceKey::ConversationVoice).await;
+    assert_eq!(initial, "", "the placeholder must not pre-fill");
+    type_programs(&mut app, "alloy").await;
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+    assert_eq!(app.config.conversation.voice.as_deref(), Some("alloy"));
+}
+
+/// An Allowed Hosts entry no `Host` header can match — pasted placeholder
+/// text, or a URL where a host belongs — is refused with a status message and
+/// nothing is saved. The rule itself is core's `invalid_allowed_host`.
+#[test]
+fn mcp_allowed_hosts_refuses_entries_no_host_can_match() {
+    let mut app = make_test_app();
+    app.config.mcp.allowed_hosts = vec!["cc.example.com".into()];
+    for bad in [
+        "(default: localhost, 127.0.0.1, ::1)",
+        "cc.example.com, bad host",
+        "(x)",
+        "https://cc.example.com",
+        "cc.example.com/mcp",
+    ] {
+        app.ui_state.status_message = None;
+        app.apply_settings_edit(ServerKey::McpAllowedHosts, bad);
+        assert_eq!(app.config.mcp.allowed_hosts, ["cc.example.com"], "{bad}");
+        assert!(app.ui_state.status_message.is_some(), "{bad}: says why");
+    }
+    app.apply_settings_edit(ServerKey::McpAllowedHosts, "a.example, [::1]:8080");
+    assert_eq!(app.config.mcp.allowed_hosts, ["a.example", "[::1]:8080"]);
+}
+
+/// A CORS entry no browser `Origin` can equal — pasted placeholder text, a
+/// trailing slash or path, a missing scheme, upper case — is refused with a
+/// status message and nothing is saved. The rule is core's
+/// `invalid_cors_origin`.
+#[test]
+fn cors_origins_refuse_entries_no_origin_can_match() {
+    let mut app = make_test_app();
+    app.config.server.cors_allowed_origins = vec!["http://localhost:3000".into()];
+    for bad in [
+        "(none)",
+        "http://localhost:3000/",
+        "https://cc.example.com/app",
+        "localhost:3000",
+        "http://localhost:3000, cc.example.com",
+        "HTTPS://CC.example.com",
+        "http://user@cc.example.com",
+    ] {
+        app.ui_state.status_message = None;
+        app.apply_settings_edit(ServerKey::CorsAllowedOrigins, bad);
+        assert_eq!(
+            app.config.server.cors_allowed_origins,
+            ["http://localhost:3000"],
+            "{bad}"
+        );
+        let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+        assert!(msg.starts_with("Not an origin: "), "{bad}: {msg}");
+    }
+    app.apply_settings_edit(
+        ServerKey::CorsAllowedOrigins,
+        "https://cc.example.com, http://[::1]:5173",
+    );
+    assert_eq!(
+        app.config.server.cors_allowed_origins,
+        ["https://cc.example.com", "http://[::1]:5173"]
+    );
+    // Blank still means "no origins", the row's placeholder.
+    app.apply_settings_edit(ServerKey::CorsAllowedOrigins, "  ");
+    assert!(app.config.server.cors_allowed_origins.is_empty());
+}
+
+/// A WIP-limit typo is refused, not read as "unlimited": the limit is kept
+/// and a status message says why. Only a blank submit unsets it.
+#[test]
+fn in_progress_limit_refuses_a_typo_and_keeps_the_limit() {
+    let mut app = make_test_app();
+    app.config.in_progress_limit = Some(3);
+    for bad in ["abc", "0", "-2", "3.5", "(unlimited)"] {
+        app.ui_state.status_message = None;
+        app.apply_settings_edit(GeneralKey::InProgressLimit, bad);
+        assert_eq!(app.config.in_progress_limit, Some(3), "{bad}");
+        let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+        assert!(msg.contains(bad), "{bad}: {msg}");
+    }
+    app.apply_settings_edit(GeneralKey::InProgressLimit, " 5 ");
+    assert_eq!(app.config.in_progress_limit, Some(5));
+    app.apply_settings_edit(GeneralKey::InProgressLimit, "");
+    assert_eq!(app.config.in_progress_limit, None);
+}
+
+/// Every optional row showing its placeholder — the directory rows, the WIP
+/// limit, the CORS list — opens an empty editor, so typing over `(default)`
+/// cannot save `(default)/x` as a relative path.
+#[tokio::test]
+async fn optional_rows_open_empty_over_their_placeholder() {
+    let mut app = make_test_app();
+    app.config.worktrees_dir = None;
+    app.config.projects_dir = None;
+    app.config.commander_dir = None;
+    app.config.in_progress_limit = None;
+    app.config.server.cors_allowed_origins.clear();
+    for (tab, key) in [
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::WorktreesDir),
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::ProjectsDir),
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::CommanderDir),
+        ),
+        (
+            SettingsTab::General,
+            SettingKey::from(GeneralKey::InProgressLimit),
+        ),
+        (
+            SettingsTab::Server,
+            SettingKey::from(ServerKey::CorsAllowedOrigins),
+        ),
+    ] {
+        assert_eq!(
+            open_settings_text_editor(&mut app, tab, key).await,
+            "",
+            "{key:?}"
+        );
+        app.ui_state.modal = Modal::None;
+    }
+}
+
+/// Open the Voice tab's microphone picker over a configured device.
+async fn open_microphone_picker(app: &mut App) {
+    use crate::app::SettingsState;
+    use crossterm::event::KeyCode;
+
+    let rows = app.build_settings_rows(SettingsTab::Voice);
+    let selected_row = rows
+        .iter()
+        .position(|r| r.key == SettingKey::from(VoiceKey::SttInputDevice))
+        .unwrap();
+    assert!(!rows[selected_row].placeholder, "a set device is a value");
+    app.ui_state.modal = Modal::Settings(SettingsState {
+        tab: SettingsTab::Voice,
+        selected_row,
+        editing: None,
+        rows,
+        sections_state: Default::default(),
+        workspaces_state: Default::default(),
+        programs_state: Default::default(),
+        theme_scope: Default::default(),
+        search: None,
+    });
+    feed_programs_key(app, KeyCode::Enter).await;
+}
+
+/// A picker entry whose real value reads `(auto)` — here a configured,
+/// unplugged microphone — commits that value, not blank: only the typed
+/// unset entry ([`crate::app::PickerOption::unset`]) clears a setting.
+#[tokio::test]
+async fn a_picker_value_spelled_auto_is_committed_verbatim() {
+    use crossterm::event::KeyCode;
+
+    let mut app = make_test_app();
+    app.apply_settings_edit(VoiceKey::SttInputDevice, "(auto)");
+    open_microphone_picker(&mut app).await;
+    feed_programs_key(&mut app, KeyCode::Enter).await;
+    assert_eq!(app.config.stt.input_device.as_deref(), Some("(auto)"));
+}
+
+/// The microphone picker's "system default" entry is a typed `None`, not the
+/// string `(default)`: a device whose real id is spelled `(default)` is kept
+/// as that device, both when stored and when the picker is opened and
+/// committed over it.
+#[tokio::test]
+async fn microphone_named_like_the_default_is_not_the_default() {
+    use crate::app::SettingsEditing;
+    use crossterm::event::KeyCode;
+
+    let mut app = make_test_app();
+    app.apply_settings_edit(VoiceKey::SttInputDevice, "(default)");
+    assert_eq!(app.config.stt.input_device.as_deref(), Some("(default)"));
+
+    open_microphone_picker(&mut app).await;
+    let Modal::Settings(s) = &app.ui_state.modal else {
+        panic!("expected a settings modal");
+    };
+    let Some(SettingsEditing::OptionPicker { options, selected }) = &s.editing else {
+        panic!("expected the microphone picker, got {:?}", s.editing);
+    };
+    assert_eq!(options[0].value, None, "the default entry carries no id");
+    assert_eq!(options[*selected].value.as_deref(), Some("(default)"));
+    // Committing the preselected entry keeps the device.
+    feed_programs_key(&mut app, KeyCode::Enter).await;
+    assert_eq!(app.config.stt.input_device.as_deref(), Some("(default)"));
+
+    // And unsetting still reads as the default, shown as a placeholder.
+    app.apply_settings_edit(VoiceKey::SttInputDevice, "");
+    assert_eq!(app.config.stt.input_device, None);
+    let row = app
+        .build_settings_rows(SettingsTab::Voice)
+        .into_iter()
+        .find(|r| r.key == SettingKey::from(VoiceKey::SttInputDevice))
+        .unwrap();
+    assert!(row.placeholder);
+    assert_eq!(row.text_value(), "(default)");
+}
+
+#[test]
+fn mcp_settings_reject_bad_values_without_changing_config() {
+    let mut app = make_test_app();
+    let before = app.config.mcp.clone();
+    app.apply_settings_edit(ServerKey::McpBind, "not-an-ip");
+    for bad in ["0", "70000", "eight"] {
+        app.apply_settings_edit(ServerKey::McpPort, bad);
+    }
+    assert_eq!(app.config.mcp, before);
+}
+
+/// An enabled MCP listener must have its own port: the modal refuses an MCP
+/// port equal to the server's, and a server port equal to the MCP one, saying
+/// why. A disabled `[mcp]` binds nothing, so it conflicts with nothing.
+#[test]
+fn mcp_and_server_ports_must_differ() {
+    let mut app = make_test_app();
+    app.apply_settings_edit(ServerKey::Port, "7878");
+    app.apply_settings_edit(ServerKey::McpPort, "7878");
+    assert_eq!(app.config.mcp.port, 7878, "disabled MCP takes any port");
+
+    app.config.mcp.enabled = true;
+    app.apply_settings_edit(ServerKey::McpPort, "7880");
+
+    app.apply_settings_edit(ServerKey::McpPort, "7878");
+    assert_eq!(app.config.mcp.port, 7880);
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    // Exactly the file-sourced wording: the modal checks config.toml values
+    // only, so it never attributes a value to a `CC_SERVER_*` variable.
+    assert_eq!(
+        msg,
+        "[mcp] port must differ from [server] port (both are 7878)"
+    );
+
+    app.ui_state.status_message = None;
+    app.apply_settings_edit(ServerKey::Port, "7880");
+    assert_eq!(app.config.server.port, 7878);
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert!(msg.contains("[mcp] port"), "{msg}");
+}
+
+/// Enabling MCP is an edit that can create the port conflict too: with MCP off
+/// its port may equal the server's, so turning it on must be refused, not
+/// saved as a config the server would then refuse to start MCP from.
+#[test]
+fn enabling_mcp_on_the_server_port_is_refused() {
+    let mut app = make_test_app();
+    app.apply_settings_edit(ServerKey::Port, "7878");
+    app.apply_settings_edit(ServerKey::McpPort, "7878");
+    app.apply_bool_setting(ToggleKey::McpEnabled, true);
+    assert!(!app.config.mcp.enabled, "a conflicting MCP must stay off");
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert!(msg.contains("[server] port"), "{msg}");
+
+    app.ui_state.status_message = None;
+    app.apply_settings_edit(ServerKey::McpPort, "7880");
+    app.apply_bool_setting(ToggleKey::McpEnabled, true);
+    assert!(app.config.mcp.enabled);
+    assert!(app.ui_state.status_message.is_none());
+}
+
+/// The admin token must never be the MCP token (the MCP token is handed to
+/// third parties): the modal refuses a `[server]` token equal to an enabled
+/// `[mcp]`'s, and refuses enabling an `[mcp]` whose token is the admin one.
+#[test]
+fn the_server_token_may_not_be_the_mcp_token() {
+    let mut app = make_test_app();
+    app.config.mcp.token = Some("shared".into());
+    app.apply_bool_setting(ToggleKey::McpEnabled, true);
+    assert!(app.config.mcp.enabled);
+
+    app.apply_settings_edit(ServerKey::Token, "shared");
+    assert_ne!(app.config.server.token.as_deref(), Some("shared"));
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert_eq!(msg, "[mcp] token must differ from [server] token");
+
+    app.apply_bool_setting(ToggleKey::McpEnabled, false);
+    app.apply_settings_edit(ServerKey::Token, "shared");
+    assert_eq!(app.config.server.token.as_deref(), Some("shared"));
+    app.ui_state.status_message = None;
+    app.apply_bool_setting(ToggleKey::McpEnabled, true);
+    assert!(
+        !app.config.mcp.enabled,
+        "enabling would reuse the admin token"
+    );
+    assert!(app.ui_state.status_message.is_some());
+}
+
+/// The modal checks the file's `[server]` and `[mcp]` values — what it edits
+/// and saves — and nothing else: `CC_SERVER_*` overrides are checked when the
+/// server starts. So a conflict in the file, fixed in one edit, is accepted
+/// whatever the TUI's environment holds.
+#[test]
+fn a_file_conflict_fixed_in_one_edit_is_accepted() {
+    let mut app = make_test_app();
+    app.config.server.port = 7878;
+    app.config.mcp.enabled = true;
+    app.config.mcp.port = 7878;
+
+    app.apply_settings_edit(ServerKey::Port, "7880");
+    assert_eq!(
+        app.config.server.port, 7880,
+        "{:?}",
+        app.ui_state.status_message
+    );
+    assert!(app.ui_state.status_message.is_none());
+}
+
+/// A config that already breaks a rule (hand-edited) must stay fixable from the
+/// modal: an edit is refused only for a problem it introduces, so fixing one
+/// of two problems is not blocked by the other.
+#[test]
+fn an_existing_conflict_does_not_block_fixing_another() {
+    let mut app = make_test_app();
+    app.config.server.port = 7878;
+    app.config.server.token = Some("shared".into());
+    app.config.mcp.enabled = true;
+    app.config.mcp.port = 7878;
+    app.config.mcp.token = Some("shared".into());
+
+    app.apply_settings_edit(ServerKey::McpPort, "7880");
+    assert_eq!(app.config.mcp.port, 7880);
+    app.apply_settings_edit(ServerKey::Token, "admin");
+    assert_eq!(app.config.server.token.as_deref(), Some("admin"));
 }
 
 // --- Palette: copy server token -------------------------------------------
@@ -1214,6 +1863,7 @@ fn copy_server_token_is_offered_once_a_server_is_listening() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     });
     assert!(
         app.ui_state
@@ -1271,6 +1921,7 @@ fn pairing_details_needs_a_listening_server_with_a_token() {
     let no_auth = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: None,
+        mcp_failure: None,
     };
     let err = pairing_details(Some(&no_auth)).expect_err("no token to copy");
     assert!(err.contains("no token"), "{err}");
@@ -1278,6 +1929,7 @@ fn pairing_details_needs_a_listening_server_with_a_token() {
     let listening = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("super-secret-token".into()),
+        mcp_failure: None,
     };
     let (url, token) = pairing_details(Some(&listening)).expect("pairable");
     assert_eq!(url, "http://127.0.0.1:7878");
@@ -1317,14 +1969,6 @@ fn test_apply_worktrees_dir_empty_clears_to_none() {
 }
 
 #[test]
-fn test_apply_worktrees_dir_default_sentinel_clears_to_none() {
-    let mut app = make_test_app();
-    app.config.worktrees_dir = Some(std::path::PathBuf::from("/custom"));
-    app.apply_settings_edit(GeneralKey::WorktreesDir, "(default)");
-    assert_eq!(app.config.worktrees_dir, None);
-}
-
-#[test]
 fn test_projects_dir_row_shows_default_when_none() {
     let mut app = make_test_app();
     // The fixture pins `projects_dir` into its temp dir so no test can clone
@@ -1346,16 +1990,13 @@ fn test_projects_dir_row_shows_custom_path() {
 }
 
 #[test]
-fn test_apply_projects_dir_round_trips_through_the_default_sentinel() {
+fn test_apply_projects_dir_sets_and_clears() {
     let mut app = make_test_app();
     app.apply_settings_edit(GeneralKey::ProjectsDir, "/my/projects");
     assert_eq!(
         app.config.projects_dir,
         Some(std::path::PathBuf::from("/my/projects"))
     );
-    app.apply_settings_edit(GeneralKey::ProjectsDir, "(default)");
-    assert_eq!(app.config.projects_dir, None);
-    app.config.projects_dir = Some(std::path::PathBuf::from("/my/projects"));
     app.apply_settings_edit(GeneralKey::ProjectsDir, "");
     assert_eq!(app.config.projects_dir, None);
 }
@@ -1641,8 +2282,8 @@ fn test_apply_stt_text_fields() {
     assert_eq!(app.config.stt.model, "large-v3-turbo");
     assert_eq!(app.config.stt.language.as_deref(), Some("en"));
 
-    // Sentinel / empty clears the optional fields back to None.
-    app.apply_settings_edit(VoiceKey::SttLanguage, "(auto)");
+    // Empty clears the optional fields back to None.
+    app.apply_settings_edit(VoiceKey::SttLanguage, "");
     assert_eq!(app.config.stt.language, None);
     app.apply_settings_edit(VoiceKey::SttPrompt, "");
     assert_eq!(app.config.stt.prompt, None);
@@ -1778,7 +2419,7 @@ fn test_apply_commander_dir_sets_and_clears() {
         app.config.commander_dir,
         Some(std::path::PathBuf::from("/my/commander"))
     );
-    app.apply_settings_edit(GeneralKey::CommanderDir, "(default)");
+    app.apply_settings_edit(GeneralKey::CommanderDir, "");
     assert_eq!(app.config.commander_dir, None);
 }
 
@@ -12918,6 +13559,44 @@ mod workspaces {
         );
     }
 
+    /// The usual theme's `(auto)` preset entry is the typed unset entry, so
+    /// picking it clears the configured preset.
+    #[tokio::test]
+    async fn the_usual_auto_preset_is_the_unset_entry() {
+        let mut app = work_theme_tab_on(ThemeKey::Scope).await;
+        app.config.theme.preset = Some("lcars".into());
+        persist_seeded_config(&app);
+        feed(&mut app, KeyCode::Enter).await;
+        let Some(SettingsEditing::OptionPicker { options, .. }) = &settings(&app).editing else {
+            panic!("the scope row opens a picker");
+        };
+        let usual = options.iter().position(|o| o.is("@usual")).unwrap();
+        for _ in 0..usual {
+            feed(&mut app, KeyCode::Char('j')).await;
+        }
+        feed(&mut app, KeyCode::Char('k')).await; // from Work's preselection
+        feed(&mut app, KeyCode::Enter).await;
+        assert_eq!(settings(&app).theme_scope, ThemeScope::Usual);
+
+        select_row(&mut app, ThemeKey::Preset);
+        feed(&mut app, KeyCode::Enter).await;
+        let Some(SettingsEditing::OptionPicker { options, selected }) = &settings(&app).editing
+        else {
+            panic!("the preset row opens a picker");
+        };
+        assert_eq!(options[0].label, "(auto)");
+        assert_eq!(options[0].value, None, "(auto) is the unset entry");
+        assert!(
+            options[*selected].is("lcars"),
+            "preselects the configured preset"
+        );
+        for _ in 0..*selected {
+            feed(&mut app, KeyCode::Char('k')).await;
+        }
+        feed(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.config.theme.preset, None);
+    }
+
     #[tokio::test]
     async fn a_workspace_preset_is_a_new_base_without_the_usual_overrides() {
         let mut app = work_theme_tab_on(ThemeKey::Preset).await;
@@ -12932,7 +13611,7 @@ mod workspaces {
         };
         assert_eq!(options[0].label, "(usual)");
         assert!(options.iter().all(|o| o.label != "(auto)"));
-        let lcars = options.iter().position(|o| o.value == "lcars").unwrap();
+        let lcars = options.iter().position(|o| o.is("lcars")).unwrap();
         for _ in 0..lcars {
             feed(&mut app, KeyCode::Char('j')).await;
         }

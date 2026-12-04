@@ -33,17 +33,17 @@ use crate::config::{AppState, Config, ConfigStore, ProgramEntry, StateStore};
 use crate::error::{ConfigError, GitError, Result, SessionError};
 use crate::git::{
     CloneJobs, CloneOutcome, ComposedDiff, GitBackend, ParsedDiff, PrCheckResult,
-    clone_source_rejected, compose_review_diff, compute_branch_diff, diff_stat_summary,
-    effective_pr_state, enrich_binary_sizes, is_gh_available, list_repos, list_worktrees_at,
-    parse_unified_diff, prefer_remote_branch, read_base_blob, read_worktree_file, ref_exists_cli,
-    run_clone,
+    clone_source_rejected, compose_review_diff, compose_review_diff_within, compute_branch_diff,
+    diff_stat_summary, effective_pr_state, enrich_binary_sizes, is_gh_available, list_repos,
+    list_worktrees_at, parse_unified_diff, prefer_remote_branch, read_base_blob,
+    read_worktree_file, ref_exists_cli, run_clone,
 };
 use crate::reviewed::{FileSelection, ReviewedStore, SetReviewedOutcome};
 use crate::session::workspace;
 use crate::session::{
-    AgentState, CascadeOutcome, ProjectId, ScanResult, SessionId, SessionLookup, SessionManager,
-    SessionStatus, WorktreeSession, apply_assignment, clear_override_and_reassign,
-    decide_branch_reconcile, find_session, find_session_exact, program_with_agent_flags,
+    AgentState, CascadeOutcome, ProjectId, ScanResult, SessionId, SessionManager, SessionStatus,
+    WorktreeSession, apply_assignment, clear_override_and_reassign, decide_branch_reconcile,
+    find_session, find_session_exact, program_with_agent_flags,
 };
 use crate::telemetry::{ConfigSnapshot, EnvFingerprint, FrontendInfo, Telemetry};
 use crate::term_caps::ColorMode;
@@ -66,6 +66,8 @@ pub struct CommanderService {
     comments: Arc<CommentStore>,
     reviewed: Arc<ReviewedStore>,
     telemetry: Telemetry,
+    /// The embedding application, as given to [`Self::new`].
+    frontend: Arc<FrontendInfo>,
     /// Bounded in-memory ledger of recent cascade / push-stack operations,
     /// surfaced through [`Self::snapshot`]. Capped at
     /// [`OPERATION_LEDGER_CAP`]; oldest entries are evicted.
@@ -183,6 +185,7 @@ impl CommanderService {
             comments,
             reviewed,
             telemetry,
+            frontend: Arc::new(frontend),
             operations: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             next_op_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             gh_available: Arc::new(tokio::sync::OnceCell::new()),
@@ -231,6 +234,13 @@ impl CommanderService {
     /// telemetry is disabled.
     pub fn telemetry(&self) -> &Telemetry {
         &self.telemetry
+    }
+
+    /// The application embedding this service — its name and version, for
+    /// anything that has to identify the app to a peer (the MCP listener's
+    /// `serverInfo`). Not [`crate::VERSION`], which is this library's.
+    pub fn frontend(&self) -> &FrontendInfo {
+        &self.frontend
     }
 
     pub fn session_manager(&self) -> &SessionManager {
@@ -806,28 +816,22 @@ impl CommanderService {
         Ok(build_session_info_list(&state, include_stopped))
     }
 
+    /// Resolve a session by title, full ID or ID prefix ([`find_session`]).
+    /// A query matching several sessions is a
+    /// [`SessionError::Ambiguous`](crate::error::SessionError::Ambiguous).
     pub async fn find_session(&self, query: &str) -> Result<Option<SessionInfo>> {
         let state = self.store.read().await;
-        Ok(find_session_info(&state, query))
+        let found = find_session(&state, query)?;
+        Ok(found.map(|session| session_info_in(&state, session)))
     }
 
     /// Resolve a session by an *exact* title or full ID, surfacing ambiguity
     /// rather than picking arbitrarily. Used by destructive commands where a
     /// loose prefix match could act on the wrong session.
-    pub async fn find_session_exact(&self, query: &str) -> Result<SessionLookup<SessionInfo>> {
+    pub async fn find_session_exact(&self, query: &str) -> Result<Option<SessionInfo>> {
         let state = self.store.read().await;
-        Ok(match find_session_exact(&state, query) {
-            SessionLookup::Found(session) => {
-                let project_name = state
-                    .projects
-                    .get(&session.project_id)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("unknown");
-                SessionLookup::Found(session_info_from_session(session, project_name))
-            }
-            SessionLookup::NotFound => SessionLookup::NotFound,
-            SessionLookup::Ambiguous(n) => SessionLookup::Ambiguous(n),
-        })
+        let found = find_session_exact(&state, query)?;
+        Ok(found.map(|session| session_info_in(&state, session)))
     }
 
     pub async fn get_session_detail(
@@ -837,7 +841,7 @@ impl CommanderService {
     ) -> Result<Option<SessionDetail>> {
         let (found, project_name) = {
             let state = self.store.read().await;
-            let Some(session) = find_session(&state, query) else {
+            let Some(session) = find_session(&state, query)? else {
                 return Ok(None);
             };
             let pname = state
@@ -860,18 +864,7 @@ impl CommanderService {
             AgentState::Unknown
         };
 
-        let diff_stat = if found.worktree_path.exists() {
-            // Resolve the base exactly as the review view does — prefer the PR
-            // target branch, then the captured fork point, then HEAD — and pass
-            // it through the merge-base so the stat counts only this branch's
-            // changes (not changes the base accrued since the fork). Keeps the
-            // CLI diffstat consistent with the review diff.
-            let base = ReviewBase::of(&found).git_ref(&found.worktree_path).await;
-            let target = crate::git::diff_target(&found.worktree_path, &base).await;
-            diff_stat_summary(&found.worktree_path, &target).await
-        } else {
-            None
-        };
+        let diff_stat = diff_stat_at(&found.worktree_path, ReviewBase::of(&found)).await;
 
         let pane_content = if found.status.is_active() && lines.is_some() {
             let n = lines.map(clamp_log_lines);
@@ -888,20 +881,69 @@ impl CommanderService {
         }))
     }
 
+    /// A session's diffstat summary ("3 files changed, …") against its review
+    /// base — the same figure [`Self::get_session_detail`] reports, without its
+    /// agent-state capture. `None` when the session has no worktree on disk.
+    pub async fn diff_stat(&self, session_id: &SessionId) -> Result<Option<String>> {
+        let (worktree, base) = self.review_target(session_id).await?;
+        Ok(diff_stat_at(&worktree, base).await)
+    }
+
+    /// A session's full unified diff against the same review base
+    /// [`Self::diff_stat`] summarises, untracked files included — the review
+    /// view's composition, with the base resolved by the same code
+    /// ([`review_ref_at`], then one shared `HEAD` fallback), so the summary and
+    /// the diff cannot disagree about what changed. `None` when the session has
+    /// no worktree on disk; an empty `raw` when nothing changed.
+    ///
+    /// With a `budget`, untracked files stop being diffed once the composition
+    /// reaches that many bytes ([`compose_review_diff_within`]), for a caller
+    /// that will cut it there anyway; [`ComposedDiff::untracked`] then says
+    /// whether any were left out, and whether for length or because git failed.
+    pub async fn review_diff(
+        &self,
+        session_id: &SessionId,
+        budget: Option<usize>,
+    ) -> Result<Option<ComposedDiff>> {
+        let (worktree, base) = self.review_target(session_id).await?;
+        let Some(base) = review_ref_at(&worktree, base).await else {
+            return Ok(None);
+        };
+        Ok(Some(
+            compose_review_diff_within(&worktree, &base, budget).await?,
+        ))
+    }
+
     pub async fn get_pane_content(
         &self,
         query: &str,
         lines: Option<usize>,
     ) -> Result<Option<String>> {
-        let state = self.store.read().await;
-        let Some(session) = find_session(&state, query) else {
+        let id = find_session(&*self.store.read().await, query)?.map(|s| s.id);
+        match id {
+            Some(id) => self.pane_content(&id, lines).await,
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::get_pane_content`] for a session already resolved to its id;
+    /// `None` when no session has it (or its pane cannot be captured).
+    pub async fn pane_content(
+        &self,
+        session_id: &SessionId,
+        lines: Option<usize>,
+    ) -> Result<Option<String>> {
+        let tmux_name = self
+            .store
+            .read()
+            .await
+            .sessions
+            .get(session_id)
+            .map(|s| s.tmux_session_name.clone());
+        let Some(tmux_name) = tmux_name else {
             return Ok(None);
         };
-        let tmux_name = session.tmux_session_name.clone();
-        drop(state);
-
-        let n = lines.map(clamp_log_lines);
-        capture_pane(&self.manager.tmux, &tmux_name, n).await
+        capture_pane(&self.manager.tmux, &tmux_name, lines.map(clamp_log_lines)).await
     }
 
     /// Resolve a session query (full UUID, ID prefix, or exact title) to its
@@ -910,7 +952,7 @@ impl CommanderService {
     /// session, reusing the same `find_session` matching the CLI/HTTP API use.
     pub async fn resolve_tmux_session(&self, query: &str) -> Result<Option<String>> {
         let state = self.store.read().await;
-        Ok(find_session(&state, query).map(|s| s.tmux_session_name.clone()))
+        Ok(find_session(&state, query)?.map(|s| s.tmux_session_name.clone()))
     }
 
     /// Resolve a session query to its **shell** pane's tmux session name,
@@ -923,7 +965,7 @@ impl CommanderService {
     pub async fn resolve_shell_tmux_session(&self, query: &str) -> Result<Option<String>> {
         let session_id = {
             let state = self.store.read().await;
-            find_session(&state, query).map(|s| s.id)
+            find_session(&state, query)?.map(|s| s.id)
         };
         match session_id {
             Some(id) => Ok(Some(self.manager.ensure_shell_session(&id).await?)),
@@ -946,7 +988,7 @@ impl CommanderService {
     ) -> Result<Option<String>> {
         let session_id = {
             let state = self.store.read().await;
-            find_session(&state, query).map(|s| s.id)
+            find_session(&state, query)?.map(|s| s.id)
         };
         let Some(id) = session_id else {
             return Ok(None);
@@ -1768,8 +1810,8 @@ impl CommanderService {
     }
 
     /// Resolve the worktree path and review base for a session under a brief
-    /// read lock. Shared by `open_review`, `refresh_review_if_changed` and
-    /// `fetch_diff_blob`.
+    /// read lock. Shared by `open_review`, `refresh_review_if_changed`,
+    /// `review_diff` and `fetch_diff_blob`.
     async fn review_target(&self, session_id: &SessionId) -> Result<(PathBuf, ReviewBase)> {
         let state = self.store.read().await;
         let session = state
@@ -2263,6 +2305,17 @@ impl CommanderService {
     pub async fn list_projects(&self) -> Vec<ProjectInfo> {
         let state = self.store.read().await;
         build_project_info_list(&state)
+    }
+
+    /// Projects and sessions (stopped included) read under one lock, so the
+    /// two agree — a caller filtering sessions by project never sees a session
+    /// whose project the other read had not.
+    pub async fn projects_and_sessions(&self) -> (Vec<ProjectInfo>, Vec<SessionInfo>) {
+        let state = self.store.read().await;
+        (
+            build_project_info_list(&state),
+            build_session_info_list(&state, true),
+        )
     }
 
     /// Remove a project and all its sessions (kills their tmux sessions first).
@@ -4028,14 +4081,14 @@ pub fn snapshot_from_state(state: &AppState) -> Snapshot {
     }
 }
 
-fn find_session_info(state: &AppState, query: &str) -> Option<SessionInfo> {
-    let session = find_session(state, query)?;
+/// A session's [`SessionInfo`], with its project's name looked up in `state`.
+fn session_info_in(state: &AppState, session: &WorktreeSession) -> SessionInfo {
     let project_name = state
         .projects
         .get(&session.project_id)
         .map(|p| p.name.as_str())
         .unwrap_or("unknown");
-    Some(session_info_from_session(session, project_name))
+    session_info_from_session(session, project_name)
 }
 
 async fn capture_pane(
@@ -4053,6 +4106,30 @@ async fn capture_pane(
         args.extend_from_slice(&["-S", &lines_arg]);
     }
     Ok(Some(executor.execute(&args).await?))
+}
+
+/// The git ref a session's diff is taken against, or `None` when its worktree
+/// is not on disk. Shared by every per-session diff reader
+/// ([`CommanderService::diff_stat`], [`CommanderService::review_diff`]) so
+/// none of them resolves the base differently.
+async fn review_ref_at(worktree: &Path, base: ReviewBase) -> Option<String> {
+    if !worktree.exists() {
+        return None;
+    }
+    Some(base.git_ref(worktree).await)
+}
+
+/// The diffstat summary of `worktree` against `base`, resolved by
+/// [`review_ref_at`], or `None` when the worktree is not on disk.
+///
+/// The base is resolved exactly as the review view does — prefer the PR target
+/// branch, then the captured fork point, then HEAD — and passed through the
+/// merge-base so the stat counts only this branch's changes (not changes the
+/// base accrued since the fork). Keeps the CLI diffstat consistent with the
+/// review diff.
+async fn diff_stat_at(worktree: &Path, base: ReviewBase) -> Option<String> {
+    let base = review_ref_at(worktree, base).await?;
+    diff_stat_summary(worktree, &base).await
 }
 
 /// Maximum lines allowed for a pane-capture line count (the CLI `log` command's
@@ -4402,21 +4479,16 @@ mod tests {
     }
 
     #[test]
-    fn find_session_info_by_title() {
+    fn session_info_in_names_the_project() {
         let project = make_project("repo");
         let s = make_session_for_project("fix-auth", project.id);
         let expected_id = s.id;
         let state = make_state_with_project(&project, vec![s]);
 
-        let info = find_session_info(&state, "fix-auth").unwrap();
+        let session = find_session(&state, "fix-auth").unwrap().unwrap();
+        let info = session_info_in(&state, session);
         assert_eq!(info.session_id, expected_id);
         assert_eq!(info.project_name, "repo");
-    }
-
-    #[test]
-    fn find_session_info_returns_none_for_missing() {
-        let state = AppState::new();
-        assert!(find_session_info(&state, "nope").is_none());
     }
 
     #[test]
@@ -5377,6 +5449,55 @@ mod tests {
             ApplyOutcome::Deferred { count, .. } => assert_eq!(count, 1),
             other => panic!("expected Deferred, got {other:?}"),
         }
+    }
+
+    /// `diff_stat` is the figure `get_session_detail` reports, reached by id
+    /// and without the detail's agent-state capture; an unknown id is an error.
+    #[tokio::test]
+    async fn diff_stat_matches_the_session_detail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        // The seed's only change is a file named `changed.txt`, whose stat
+        // line must not be mistaken for the summary line.
+        let (sid, _repo) = seed_review_repo(&svc, &dir).await;
+
+        let stat = svc.diff_stat(&sid).await.unwrap();
+        assert_eq!(
+            stat.as_deref(),
+            Some("1 file changed, 1 insertion(+), 1 deletion(-)")
+        );
+        let detail = svc
+            .get_session_detail(&sid.as_uuid().to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.diff_stat, stat);
+        assert!(svc.diff_stat(&SessionId::new()).await.is_err());
+    }
+
+    /// A review base that resolves to nothing (a deleted branch, no frozen
+    /// fallback) degrades to `HEAD` for the summary exactly as for the full
+    /// diff: the summary must not say "no changes" beside a diff showing one.
+    #[tokio::test]
+    async fn diff_stat_and_review_diff_agree_on_an_unresolvable_base() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (sid, _repo) = seed_review_repo(&svc, &dir).await;
+        svc.store()
+            .mutate(move |state| {
+                let session = state.sessions.get_mut(&sid).unwrap();
+                session.base_branch = Some("no-such-branch".into());
+                session.base_commit = None;
+            })
+            .await
+            .unwrap();
+
+        let diff = svc.review_diff(&sid, None).await.unwrap().unwrap().raw;
+        assert!(diff.contains("+++ b/changed.txt"), "{diff}");
+        assert_eq!(
+            svc.diff_stat(&sid).await.unwrap().as_deref(),
+            Some("1 file changed, 1 insertion(+), 1 deletion(-)")
+        );
     }
 
     /// A snapshot carries the composition it was parsed from, so a remote

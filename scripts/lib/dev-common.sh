@@ -168,9 +168,9 @@ cc_exit_code_for_lane() {
 cc_lane_description() {
   case "${1:-}" in
     fmt) printf 'cargo fmt --check (workspace + client/rust)\n' ;;
-    clippy) printf 'cargo clippy --workspace --all-targets -- -D warnings\n' ;;
+    clippy) printf 'cargo clippy --workspace --all-targets -- -D warnings; server without mcp\n' ;;
     build) printf 'cargo build --workspace --all-targets\n' ;;
-    test) printf 'cargo test --workspace\n' ;;
+    test) printf 'cargo test --workspace; server lib without mcp\n' ;;
     pub-get) printf 'flutter pub get (client lanes need resolved packages)\n' ;;
     dart-format) printf 'client/tool/dart-format.sh --check\n' ;;
     analyze) printf 'flutter analyze lib test integration_test\n' ;;

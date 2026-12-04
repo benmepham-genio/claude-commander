@@ -42,6 +42,8 @@ pub mod reviewed;
 pub mod session;
 pub mod telemetry;
 pub mod term_caps;
+#[cfg(all(test, unix))]
+mod test_fs;
 pub mod tmux;
 
 pub use config::keybindings::editor_trigger_bytes;

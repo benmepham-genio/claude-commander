@@ -75,7 +75,8 @@ pub enum ClientControl {
     /// WS upgrade, so the token travels in-band here. **Never logged.**
     Auth { token: String },
     /// Second frame: attach to a session. `session_id` is resolved exactly like
-    /// the HTTP API's `find_session` (full UUID, ID prefix, or exact title).
+    /// the HTTP API's `find_session` (full UUID, ID prefix, or exact title;
+    /// a query several sessions match is refused with an error frame).
     /// `kind` selects the agent pane (default) or the paired shell pane; it is
     /// omitted on the wire for an agent attach, so an old client's
     /// `{"type":"attach","session_id":…}` frame parses unchanged.

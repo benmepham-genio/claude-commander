@@ -113,6 +113,43 @@ pub enum SessionError {
     /// ([`crate::session::SetBaseRejection`]) is what the user reads.
     #[error(transparent)]
     InvalidBase(#[from] crate::session::SetBaseRejection),
+
+    /// A session query matched more than one session at the strictest tier
+    /// that matched anything (an id prefix shared by several ids, or a title
+    /// several sessions share). Raised by [`crate::session::find_session`] and
+    /// [`crate::session::find_session_exact`] rather than acting on whichever
+    /// match came first.
+    #[error("{}", ambiguous_message(.query, .candidates))]
+    Ambiguous {
+        query: String,
+        /// Every matching session, sorted by title then id.
+        candidates: Vec<SessionCandidate>,
+    },
+}
+
+/// A session named by a [`SessionError::Ambiguous`]: enough to tell the
+/// candidates apart and pick one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCandidate {
+    pub id: SessionId,
+    pub title: String,
+}
+
+/// How many candidates an ambiguity message names before "and N more".
+const AMBIGUOUS_SHOWN: usize = 3;
+
+fn ambiguous_message(query: &str, candidates: &[SessionCandidate]) -> String {
+    let mut names = candidates
+        .iter()
+        .take(AMBIGUOUS_SHOWN)
+        .map(|c| format!("{} ({})", c.id.as_uuid(), c.title))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hidden = candidates.len().saturating_sub(AMBIGUOUS_SHOWN);
+    if hidden > 0 {
+        names.push_str(&format!(" and {hidden} more"));
+    }
+    format!("\"{query}\" matches {} sessions: {names}", candidates.len())
 }
 
 /// A pasted-image rejection from the shared wire contract
@@ -362,6 +399,41 @@ fn file_selection_message(missing: &[String], changed: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidate(n: u128, title: &str) -> SessionCandidate {
+        SessionCandidate {
+            id: SessionId::from_uuid(uuid::Uuid::from_u128(n)),
+            title: title.to_string(),
+        }
+    }
+
+    #[test]
+    fn ambiguous_names_every_candidate_when_few() {
+        let err = SessionError::Ambiguous {
+            query: "0000".into(),
+            candidates: vec![candidate(1, "fix auth"), candidate(2, "login")],
+        };
+        assert_eq!(
+            err.to_string(),
+            "\"0000\" matches 2 sessions: \
+             00000000-0000-0000-0000-000000000001 (fix auth), \
+             00000000-0000-0000-0000-000000000002 (login)"
+        );
+    }
+
+    #[test]
+    fn ambiguous_caps_the_names_and_counts_the_rest() {
+        let candidates = (1..=5).map(|n| candidate(n, &format!("s{n}"))).collect();
+        let err = SessionError::Ambiguous {
+            query: "0".into(),
+            candidates,
+        };
+        let msg = err.to_string();
+        assert!(msg.starts_with("\"0\" matches 5 sessions: "), "{msg}");
+        assert!(msg.contains("(s1)") && msg.contains("(s3)"), "{msg}");
+        assert!(!msg.contains("(s4)"), "only three names are shown: {msg}");
+        assert!(msg.ends_with(" and 2 more"), "{msg}");
+    }
 
     #[test]
     fn test_error_display() {

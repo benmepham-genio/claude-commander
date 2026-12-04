@@ -17,7 +17,11 @@ release = false
 # build core without its ALSA-linked `audio` feature. Without this, the client
 # cdylib's dev-dep on test-support would drag ALSA into the client build.
 claude-commander-core = { path = "../claude-commander-core", default-features = false }
-claude-commander-server = { path = "../claude-commander-server" }
+# Without its default `mcp` feature: nothing here needs it, and the server's own
+# tests reach this crate through a dev-dependency cycle, so a default-features
+# edge would switch `mcp` back on under `cargo test -p claude-commander-server
+# --no-default-features` and leave the no-MCP build untested.
+claude-commander-server = { path = "../claude-commander-server", default-features = false }
 
 tokio = { workspace = true }
 tempfile = "3.27"

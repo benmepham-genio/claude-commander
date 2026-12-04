@@ -68,6 +68,7 @@ pub enum ToggleKey {
     ConversationEnabled,
     // Server
     ServerAutoStart,
+    McpEnabled,
 }
 
 /// A General-tab text setting.
@@ -124,6 +125,9 @@ pub enum ServerKey {
     Port,
     Token,
     CorsAllowedOrigins,
+    McpBind,
+    McpPort,
+    McpAllowedHosts,
 }
 
 /// A Theme-tab row.

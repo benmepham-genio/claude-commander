@@ -86,7 +86,11 @@ impl ApiError {
             // Conflicting existing state → 409.
             CoreError::Session(SessionError::AlreadyExists(_))
             | CoreError::Session(SessionError::InvalidState(_))
-            | CoreError::Session(SessionError::MaxSessionsReached(_)) => StatusCode::CONFLICT,
+            | CoreError::Session(SessionError::MaxSessionsReached(_))
+            // A query several sessions match: the request is well-formed but
+            // the current set of sessions makes it name more than one. The
+            // message lists the candidates so the client can retry with one.
+            | CoreError::Session(SessionError::Ambiguous { .. }) => StatusCode::CONFLICT,
 
             // A refused stack-base retarget splits by *kind*: a target that is
             // simply wrong is the client's mistake (400), while one refused
@@ -195,6 +199,16 @@ mod tests {
     fn already_exists_maps_to_409() {
         let err = ApiError(CoreError::Session(SessionError::AlreadyExists("x".into())));
         assert_eq!(err.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn ambiguous_session_maps_to_409() {
+        let err = ApiError(CoreError::Session(SessionError::Ambiguous {
+            query: "ab".into(),
+            candidates: Vec::new(),
+        }));
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(err.kind(), "session");
     }
 
     #[test]

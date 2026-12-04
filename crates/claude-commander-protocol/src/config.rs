@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// `commander_dir`, `per_repo_worktree_dirs`), program-launch fields
 /// (`programs`, `shell_program`, `editor`, `editor_gui`,
 /// `commander_program`, `commander_enabled`, `nix_develop`), credentials
-/// (`server`, `remote_servers`, `stt`, `telemetry`) and complex nested tables
+/// (`server`, `mcp`, `remote_servers`, `stt`, `telemetry`) and complex nested tables
 /// (`keybindings`, `theme`, `workspace_themes`, `sections`, `conversation`) are
 /// intentionally absent, so a request can neither set nor reset them here —
 /// `programs` and the workspace definitions have their own dedicated routes.
@@ -143,6 +143,7 @@ mod tests {
     fn unknown_fields_are_rejected() {
         for body in [
             r#"{"server":{"bind":"0.0.0.0"}}"#,
+            r#"{"mcp":{"enabled":true}}"#,
             r#"{"worktrees_dir":"/x"}"#,
             r#"{"programs":[]}"#,
             r#"{"stt":{"api_key":"k"}}"#,

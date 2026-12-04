@@ -108,6 +108,11 @@ jobs:
       - name: Run Clippy
         run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
 
+      # No workspace member builds the server without its default `mcp`
+      # feature, so `--workspace` never compiles that configuration.
+      - name: Run Clippy Without MCP
+        run: nix develop -c cargo clippy -p claude-commander-server --no-default-features --all-targets -- -D warnings
+
   nix:
     name: Nix Build
     runs-on: ubuntu-latest
@@ -224,6 +229,13 @@ jobs:
         env:
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/poisoned-gitconfig
         run: nix develop -c cargo test --workspace
+
+      # The only run that reaches the server's `cfg(not(feature = "mcp"))`
+      # tests: no workspace member builds it without its default feature.
+      - name: Run Server Tests Without MCP
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/poisoned-gitconfig
+        run: nix develop -c cargo test -p claude-commander-server --no-default-features --lib
 
   test-macos:
     name: macOS Build & Test

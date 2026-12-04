@@ -369,3 +369,83 @@ async fn next_control(socket: &mut WebSocket) -> Option<ClientControl> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use claude_commander_core::config::storage::AppState as CoreState;
+    use claude_commander_core::session::{Project, SessionId, WorktreeSession};
+    use futures::{SinkExt, StreamExt};
+    use tempfile::TempDir;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::handlers::test_support::test_state_with;
+    use crate::router::build_router;
+
+    const DUP_1: &str = "abcd1111-0000-4000-8000-000000000001";
+    const DUP_2: &str = "abcd2222-0000-4000-8000-000000000002";
+
+    /// Two sessions titled "dup". The lookup refuses before any tmux is
+    /// touched, so no tmux server is needed.
+    fn duplicate_titles() -> CoreState {
+        let mut core = CoreState::default();
+        let mut project = Project::new("p", std::path::PathBuf::from("/tmp/p"), "main");
+        for id in [DUP_1, DUP_2] {
+            let mut s = WorktreeSession::new(
+                project.id,
+                "dup",
+                format!("dup-{id}"),
+                std::path::PathBuf::new(),
+                "claude",
+            );
+            s.id = SessionId::from_uuid(id.parse().unwrap());
+            project.add_worktree(s.id);
+            core.sessions.insert(s.id, s);
+        }
+        core.projects.insert(project.id, project);
+        core
+    }
+
+    /// An ambiguous `session_id` is answered with an error frame naming every
+    /// candidate (by full id, which an exact lookup accepts), never an attach
+    /// to whichever matched first.
+    #[tokio::test]
+    async fn ambiguous_session_id_is_an_error_frame_naming_the_candidates() {
+        let dir = TempDir::new().unwrap();
+        let app = build_router(test_state_with(&dir, duplicate_titles()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/attach"))
+            .await
+            .unwrap();
+        for frame in [
+            r#"{"type":"auth","token":"unused"}"#,
+            r#"{"type":"attach","session_id":"dup"}"#,
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Text(t))) => break t.to_string(),
+                    Some(Ok(_)) => continue,
+                    other => panic!("socket ended before a control frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("an error frame within 5s");
+        let parsed: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(parsed["type"], "error", "{frame}");
+        let message = parsed["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("{DUP_1} (dup)"))
+                && message.contains(&format!("{DUP_2} (dup)")),
+            "the error must name both candidates: {message}"
+        );
+    }
+}

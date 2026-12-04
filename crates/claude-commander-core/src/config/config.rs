@@ -92,10 +92,7 @@ impl std::fmt::Debug for RemoteServerConfig {
         f.debug_struct("RemoteServerConfig")
             .field("name", &self.name)
             .field("url", &self.url)
-            .field(
-                "token",
-                &self.token.as_ref().map(|_| "<redacted>").unwrap_or("None"),
-            )
+            .field("token", &super::redacted_token(&self.token))
             .finish()
     }
 }
@@ -442,6 +439,13 @@ pub struct Config {
     /// not model was deleted by the next settings edit.
     #[serde(default)]
     pub server: super::ServerConfig,
+
+    /// How *this* machine exposes its sessions to MCP clients: the `[mcp]`
+    /// table read by the server's MCP listener. See [`McpConfig`](super::McpConfig);
+    /// on `Config` for the same whole-struct re-serialisation reason as
+    /// `server`.
+    #[serde(default)]
+    pub mcp: super::McpConfig,
 }
 
 /// Conversation-mode (text-to-speech) settings.
@@ -681,6 +685,7 @@ impl Default for Config {
             telemetry: TelemetryConfig::default(),
             remote_servers: Vec::new(),
             server: super::ServerConfig::default(),
+            mcp: super::McpConfig::default(),
         }
     }
 }
@@ -742,6 +747,10 @@ impl Config {
         // hold it for one server and must not learn the others' — and it is
         // written to logs and support dumps by the same call sites.
         self.server.token = None;
+        // The MCP listener's token: handed to a third-party connector, so it
+        // must not be readable by anyone who merely holds the admin token
+        // either.
+        self.mcp.token = None;
         self
     }
 
@@ -1220,6 +1229,11 @@ mod tests {
                 token: Some("own-secret".into()),
                 ..Default::default()
             },
+            mcp: crate::config::McpConfig {
+                port: 9001,
+                token: Some("mcp-secret".into()),
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -1228,15 +1242,18 @@ mod tests {
         assert!(redacted.stt.api_key.is_none());
         assert!(redacted.telemetry.token.is_none());
         assert!(redacted.server.token.is_none());
+        assert!(redacted.mcp.token.is_none());
         // Non-secret fields survive.
         assert_eq!(redacted.remote_servers[0].url, "http://b:7878");
         assert_eq!(redacted.server.port, 9999);
+        assert_eq!(redacted.mcp.port, 9001);
         let json = serde_json::to_string(&redacted).unwrap();
         for secret in [
             "server-secret",
             "stt-secret",
             "telemetry-secret",
             "own-secret",
+            "mcp-secret",
         ] {
             assert!(!json.contains(secret), "{secret} survived redaction");
         }
@@ -1524,18 +1541,12 @@ speed = 1.25
     #[cfg(unix)]
     #[test]
     fn test_load_from_path_honours_legacy_default_when_migration_write_fails() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "default_program = \"codex\"\n").unwrap();
-        if std::fs::metadata(&path).unwrap().uid() == 0 {
+        if !crate::test_fs::chmod_denies_access(&path, 0o444) {
             return;
         }
-
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o444);
-        std::fs::set_permissions(&path, permissions).unwrap();
 
         let config = Config::load_from_path(&path).unwrap();
 
@@ -1545,8 +1556,6 @@ speed = 1.25
     #[cfg(unix)]
     #[test]
     fn test_load_from_path_uses_migrated_content_when_migration_write_fails() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -1563,13 +1572,9 @@ command = "codex"
 "#,
         )
         .unwrap();
-        if std::fs::metadata(&path).unwrap().uid() == 0 {
+        if !crate::test_fs::chmod_denies_access(&path, 0o444) {
             return;
         }
-
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o444);
-        std::fs::set_permissions(&path, permissions).unwrap();
 
         let config = Config::load_from_path(&path).unwrap();
 

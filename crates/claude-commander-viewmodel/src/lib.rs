@@ -33,7 +33,9 @@
 //!
 //! Keeping them apart is what keeps "is this a wire change?" answerable.
 
+pub mod activity;
 pub mod query;
+pub mod resolve;
 pub mod review;
 pub mod workspace;
 

@@ -18,6 +18,8 @@ pub mod embed;
 pub mod error;
 pub mod extract;
 pub mod handlers;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod router;
 pub mod state;
 pub mod webui;

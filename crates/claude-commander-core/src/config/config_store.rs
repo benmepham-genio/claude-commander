@@ -723,6 +723,33 @@ mod tests {
         assert_eq!(reloaded.ui_refresh_fps, 30, "the edit itself must land");
     }
 
+    /// The `[mcp]` table must survive an unrelated settings edit, for the same
+    /// reason as `[server]`: losing its token would silently break every MCP
+    /// connector configured against it.
+    #[test]
+    fn mutate_preserves_the_mcp_table() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[mcp]\nenabled = true\nbind = \"0.0.0.0\"\nport = 9001\ntoken = \"mcp-sekret\"\n\
+             allowed_hosts = [\"cc.example.com\"]\n",
+        )
+        .unwrap();
+
+        let config = Config::load_from_path(&config_path).unwrap();
+        let store = ConfigStore::with_path(config, config_path.clone());
+        store.mutate(|c| c.ui_refresh_fps = 30).unwrap();
+
+        let reloaded = Config::load_from_path(&config_path).unwrap();
+        assert!(reloaded.mcp.enabled);
+        assert_eq!(reloaded.mcp.bind.to_string(), "0.0.0.0");
+        assert_eq!(reloaded.mcp.port, 9001);
+        assert_eq!(reloaded.mcp.token.as_deref(), Some("mcp-sekret"));
+        assert_eq!(reloaded.mcp.allowed_hosts, ["cc.example.com"]);
+        assert_eq!(reloaded.ui_refresh_fps, 30, "the edit itself must land");
+    }
+
     /// `[[workspaces]]`, `[main_workspace]` and `startup_workspace` must survive
     /// an unrelated settings edit — the same whole-`Config` re-serialisation
     /// that once deleted `[server]` would otherwise drop every definition.

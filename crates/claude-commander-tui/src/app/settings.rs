@@ -3,13 +3,9 @@
 use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
-
-/// Shown in the Server tab's Bearer Token row in place of the token itself, which
-/// is operator-equivalent and must not be on screen during a screen-share. Also
-/// what `apply_settings_edit` recognises as "submitted unchanged", so the two
-/// cannot drift apart.
-const TOKEN_SET_PLACEHOLDER: &str = "(set)";
-const TOKEN_UNSET_PLACEHOLDER: &str = "(not set \u{2014} generated on first serve)";
+use claude_commander_core::config::{
+    McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host, invalid_cors_origin,
+};
 
 impl App {
     /// Refresh the cached input-device list (id + friendly label) backing the
@@ -21,18 +17,18 @@ impl App {
     }
 
     /// Friendly display label for the currently-selected STT microphone: the
-    /// cached device's label, `(default)` when unset, or the raw id tagged
-    /// `(not connected)` when the configured device isn't currently present.
-    fn input_device_label(&self) -> String {
-        match self.config.stt.input_device.as_deref() {
-            None => "(default)".to_string(),
-            Some(id) => self
-                .stt_input_devices
+    /// cached device's label, or the raw id tagged `(not connected)` when the
+    /// configured device isn't currently present. `None` when unset (the
+    /// system default), which the row shows as its placeholder.
+    fn input_device_label(&self) -> Option<String> {
+        let id = self.config.stt.input_device.as_deref()?;
+        Some(
+            self.stt_input_devices
                 .iter()
                 .find(|d| d.id == id)
                 .map(|d| d.label.clone())
                 .unwrap_or_else(|| format!("{id} (not connected)")),
-        }
+        )
     }
 
     pub(super) fn build_settings_rows(&self, tab: SettingsTab) -> Vec<SettingsRow> {
@@ -45,13 +41,10 @@ impl App {
                 let c = &self.config;
                 with_section_spacers(vec![
                     SettingsRow::header("Sessions & Worktrees"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Branch Prefix",
-                        if c.branch_prefix.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            c.branch_prefix.clone()
-                        },
+                        Some(c.branch_prefix.clone()).filter(|p| !p.is_empty()),
+                        "(none)",
                         GeneralKey::BranchPrefix,
                     ),
                     SettingsRow::text(
@@ -59,20 +52,16 @@ impl App {
                         c.shell_program.clone(),
                         GeneralKey::ShellProgram,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Worktrees Directory",
-                        c.worktrees_dir
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.worktrees_dir.as_ref().map(|p| p.display().to_string()),
+                        "(default)",
                         GeneralKey::WorktreesDir,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Projects Directory",
-                        c.projects_dir
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.projects_dir.as_ref().map(|p| p.display().to_string()),
+                        "(default)",
                         GeneralKey::ProjectsDir,
                     ),
                     SettingsRow::text(
@@ -121,26 +110,23 @@ impl App {
                         c.hibernate_check_interval_secs.to_string(),
                         GeneralKey::HibernateCheckIntervalSecs,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "In Progress WIP Limit",
-                        c.in_progress_limit
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| "(unlimited)".into()),
+                        c.in_progress_limit.map(|n| n.to_string()),
+                        "(unlimited)",
                         GeneralKey::InProgressLimit,
                     ),
                     SettingsRow::header("Editor"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Editor",
-                        c.editor.clone().unwrap_or_else(|| "(auto)".into()),
+                        c.editor.clone(),
+                        "(auto)",
                         GeneralKey::Editor,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Editor is GUI",
-                        match c.editor_gui {
-                            Some(true) => "true",
-                            Some(false) => "false",
-                            None => "(auto)",
-                        },
+                        c.editor_gui.map(|gui| gui.to_string()),
+                        "(auto)",
                         GeneralKey::EditorGui,
                     ),
                     SettingsRow::header("Pull Requests & Sync"),
@@ -149,11 +135,10 @@ impl App {
                         c.code_host_provider.display_name(),
                         GeneralKey::CodeHostProvider,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "GitLab Hostname",
-                        c.gitlab_hostname
-                            .clone()
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.gitlab_hostname.clone(),
+                        "(default)",
                         GeneralKey::GitlabHostname,
                     ),
                     SettingsRow::text(
@@ -245,19 +230,16 @@ impl App {
                         c.commander_enabled,
                         ToggleKey::CommanderEnabled,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Commander Program",
-                        c.commander_program
-                            .clone()
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.commander_program.clone(),
+                        "(default)",
                         GeneralKey::CommanderProgram,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Commander Directory",
-                        c.commander_dir
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.commander_dir.as_ref().map(|p| p.display().to_string()),
+                        "(default)",
                         GeneralKey::CommanderDir,
                     ),
                     SettingsRow::header("Privacy"),
@@ -296,19 +278,22 @@ impl App {
                     ),
                     SettingsRow::text("Base URL", s.base_url.clone(), VoiceKey::SttBaseUrl),
                     SettingsRow::text("Model", s.model.clone(), VoiceKey::SttModel),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Language",
-                        s.language.clone().unwrap_or_else(|| "(auto)".into()),
+                        s.language.clone(),
+                        "(auto)",
                         VoiceKey::SttLanguage,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Prompt",
-                        s.prompt.clone().unwrap_or_else(|| "(none)".into()),
+                        s.prompt.clone(),
+                        "(none)",
                         VoiceKey::SttPrompt,
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Microphone",
                         self.input_device_label(),
+                        "(default)",
                         VoiceKey::SttInputDevice,
                     ),
                     SettingsRow::toggle(
@@ -332,9 +317,10 @@ impl App {
                         VoiceKey::ConversationBaseUrl,
                     ),
                     SettingsRow::text("Model", c.model.clone(), VoiceKey::ConversationModel),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Voice",
-                        c.voice.clone().unwrap_or_else(|| "(default)".into()),
+                        c.voice.clone(),
+                        "(default)",
                         VoiceKey::ConversationVoice,
                     ),
                     SettingsRow::text(
@@ -368,10 +354,6 @@ impl App {
             }
             SettingsTab::Server => {
                 let s = &self.config.server;
-                let token_display = match &s.token {
-                    Some(_) => TOKEN_SET_PLACEHOLDER,
-                    None => TOKEN_UNSET_PLACEHOLDER,
-                };
                 with_section_spacers(vec![
                     SettingsRow::header("Embedded Server"),
                     SettingsRow::toggle(
@@ -386,17 +368,57 @@ impl App {
                     // is on screen while screen-sharing, and the STT API key sets
                     // the same precedent by being absent from this UI entirely.
                     // Use the palette's "Copy server token" to hand it to a
-                    // client; typing over this row replaces it.
-                    SettingsRow::text("Bearer Token", token_display.to_string(), ServerKey::Token),
+                    // client. Typing over this row replaces (rotates) it;
+                    // submitting it empty keeps the token, so it cannot be
+                    // cleared here — on purpose. Deleting the key from
+                    // config.toml also rotates it: the next serve generates a
+                    // new one. A running server keeps the old token until it
+                    // is restarted.
+                    SettingsRow {
+                        placeholder: true,
+                        ..SettingsRow::text(
+                            "Bearer Token",
+                            match &s.token {
+                                Some(_) => "(set)",
+                                None => "(not set \u{2014} generated on first serve)",
+                            },
+                            ServerKey::Token,
+                        )
+                    },
                     SettingsRow::header("Browser Access"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "CORS Allowed Origins",
-                        if s.cors_allowed_origins.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            s.cors_allowed_origins.join(", ")
-                        },
+                        csv_list(&s.cors_allowed_origins),
+                        "(none)",
                         ServerKey::CorsAllowedOrigins,
+                    ),
+                    // `[mcp]`: the MCP listener runs beside the server, never on
+                    // its own. Its token is generated on first run and, like the
+                    // server token, never rendered here.
+                    SettingsRow::header("MCP"),
+                    SettingsRow::toggle(
+                        "Enable MCP",
+                        self.config.mcp.enabled,
+                        ToggleKey::McpEnabled,
+                    ),
+                    SettingsRow::text(
+                        "MCP Bind Address",
+                        self.config.mcp.bind.to_string(),
+                        ServerKey::McpBind,
+                    ),
+                    SettingsRow::text(
+                        "MCP Port",
+                        self.config.mcp.port.to_string(),
+                        ServerKey::McpPort,
+                    ),
+                    // An empty list is enforced as the loopback default
+                    // (`McpConfig::effective_allowed_hosts`), not as "none", so
+                    // it is shown as that default.
+                    SettingsRow::optional_text(
+                        "MCP Allowed Hosts",
+                        csv_list(&self.config.mcp.allowed_hosts),
+                        format!("(default: {})", default_allowed_hosts().join(", ")),
+                        ServerKey::McpAllowedHosts,
                     ),
                 ])
             }
@@ -685,15 +707,17 @@ impl App {
                 let merged = self.merged_workspaces();
                 let mut options: Vec<PickerOption> = merged
                     .iter()
-                    .map(|w| PickerOption {
-                        label: w.label.clone(),
-                        value: theme_scope_value(&ThemeScope::Workspace(w.name.clone())),
+                    .map(|w| {
+                        PickerOption::new(
+                            w.label.clone(),
+                            theme_scope_value(&ThemeScope::Workspace(w.name.clone())),
+                        )
                     })
                     .collect();
-                options.push(PickerOption {
-                    label: theme_scope_label(&ThemeScope::Usual, &merged),
-                    value: theme_scope_value(&ThemeScope::Usual),
-                });
+                options.push(PickerOption::new(
+                    theme_scope_label(&ThemeScope::Usual, &merged),
+                    theme_scope_value(&ThemeScope::Usual),
+                ));
                 state.editing = Some(option_picker(options, &theme_scope_value(&scope)));
             }
             ThemeKey::Reset => {
@@ -705,9 +729,14 @@ impl App {
                 // of its own; "(auto)" is the usual theme's inherit spelling.
                 use crate::theme::PRESET_NAMES;
                 let options: Vec<PickerOption> = match scope {
+                    // "(auto)" leads PRESET_NAMES as the unset spelling, so
+                    // it is the typed unset entry rather than a value.
                     ThemeScope::Usual => PRESET_NAMES
                         .iter()
-                        .map(|s| PickerOption::plain(*s))
+                        .map(|s| match *s {
+                            "(auto)" => PickerOption::unset(*s),
+                            name => PickerOption::plain(name),
+                        })
                         .collect(),
                     ThemeScope::Workspace(_) => std::iter::once("(usual)")
                         .chain(PRESET_NAMES.iter().copied().filter(|p| *p != "(auto)"))
@@ -1366,18 +1395,10 @@ impl App {
                 GeneralKey::BranchPrefix => self.config.branch_prefix = value.to_string(),
                 GeneralKey::ShellProgram => self.config.shell_program = value.to_string(),
                 GeneralKey::WorktreesDir => {
-                    self.config.worktrees_dir = if value.is_empty() || value == "(default)" {
-                        None
-                    } else {
-                        Some(PathBuf::from(value))
-                    };
+                    self.config.worktrees_dir = non_blank(value).map(PathBuf::from);
                 }
                 GeneralKey::ProjectsDir => {
-                    self.config.projects_dir = if value.is_empty() || value == "(default)" {
-                        None
-                    } else {
-                        Some(PathBuf::from(value))
-                    };
+                    self.config.projects_dir = non_blank(value).map(PathBuf::from);
                 }
                 GeneralKey::CloneTimeoutSecs => match value.parse::<u64>() {
                     Ok(v) if v >= 30 => {
@@ -1409,11 +1430,7 @@ impl App {
                     Err(_) => {}
                 },
                 GeneralKey::Editor => {
-                    self.config.editor = if value.is_empty() || value == "(auto)" {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.editor = non_blank(value).map(str::to_string);
                 }
                 GeneralKey::EditorGui => {
                     self.config.editor_gui = match value {
@@ -1508,26 +1525,27 @@ impl App {
                     self.config.ai_summary_model = value.to_string();
                 }
                 GeneralKey::CommanderProgram => {
-                    self.config.commander_program = if value.is_empty() || value == "(default)" {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.commander_program = non_blank(value).map(str::to_string);
                 }
                 GeneralKey::CommanderDir => {
-                    self.config.commander_dir = if value.is_empty() || value == "(default)" {
-                        None
-                    } else {
-                        Some(PathBuf::from(value))
-                    };
+                    self.config.commander_dir = non_blank(value).map(PathBuf::from);
                 }
-                GeneralKey::InProgressLimit => {
-                    self.config.in_progress_limit = if value.is_empty() || value == "(unlimited)" {
-                        None
-                    } else {
-                        value.parse::<u32>().ok().filter(|&n| n > 0)
-                    };
-                }
+                // Blank unsets the limit; anything else must be a positive
+                // whole number. A typo is refused rather than read as
+                // "unlimited", which would drop the limit without a word.
+                GeneralKey::InProgressLimit => match non_blank(value) {
+                    None => self.config.in_progress_limit = None,
+                    Some(v) => match v.trim().parse::<u32>() {
+                        Ok(n) if n > 0 => self.config.in_progress_limit = Some(n),
+                        _ => {
+                            self.set_status_message(
+                                format!("Not a positive whole number: {}", v.trim()),
+                                4,
+                            );
+                            return;
+                        }
+                    },
+                },
                 // Applied through the service by `apply_settings_edit_live`.
                 GeneralKey::CodeHostProvider | GeneralKey::GitlabHostname => {}
             },
@@ -1545,11 +1563,7 @@ impl App {
                 }
                 VoiceKey::ConversationModel => self.config.conversation.model = value.to_string(),
                 VoiceKey::ConversationVoice => {
-                    self.config.conversation.voice = if value.is_empty() || value == "(default)" {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.conversation.voice = non_blank(value).map(str::to_string);
                 }
                 VoiceKey::ConversationFormat => {
                     self.config.conversation.response_format = value.to_string();
@@ -1577,27 +1591,15 @@ impl App {
                 VoiceKey::SttBaseUrl => self.config.stt.base_url = value.to_string(),
                 VoiceKey::SttModel => self.config.stt.model = value.to_string(),
                 VoiceKey::SttLanguage => {
-                    self.config.stt.language = if value.is_empty() || value == "(auto)" {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.stt.language = non_blank(value).map(str::to_string);
                 }
                 VoiceKey::SttPrompt => {
-                    self.config.stt.prompt = if value.is_empty() || value == "(none)" {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.stt.prompt = non_blank(value).map(str::to_string);
                 }
+                // The picker's default entry commits blank (a `None` value), so
+                // no device id — even one spelled `(default)` — means "default".
                 VoiceKey::SttInputDevice => {
-                    let v = value.trim();
-                    self.config.stt.input_device =
-                        if v.is_empty() || v == "(default)" || v == "(auto)" {
-                            None
-                        } else {
-                            Some(v.to_string())
-                        };
+                    self.config.stt.input_device = non_blank(value).map(|v| v.trim().to_string());
                 }
                 VoiceKey::SttDictationSubmit => {
                     // The picker passes the human label; config/tests use tokens.
@@ -1668,60 +1670,65 @@ impl App {
 
                 self.config.keybindings.set_keys_for(action, parsed);
             }
-            SettingKey::Server(key) => match key {
-                ServerKey::Bind => match value.trim().parse::<std::net::IpAddr>() {
-                    Ok(ip) => self.config.server.bind = ip,
-                    Err(_) => {
-                        self.ui_state.status_message = Some((
-                            format!("Not an IP address: {value} (try 127.0.0.1 or 0.0.0.0)"),
-                            std::time::Instant::now() + std::time::Duration::from_secs(4),
-                        ));
-                        return;
+            SettingKey::Server(key) => {
+                // Edit copies of both tables, then save them only if together
+                // they pass the rules the server enforces at start-up.
+                let (mut server, mut mcp) = (self.config.server.clone(), self.config.mcp.clone());
+                match key {
+                    ServerKey::Bind => match self.parse_bind(value) {
+                        Some(ip) => server.bind = ip,
+                        None => return,
+                    },
+                    ServerKey::Port => match self.parse_port(value) {
+                        Some(port) => server.port = port,
+                        None => return,
+                    },
+                    ServerKey::McpPort => match self.parse_port(value) {
+                        Some(port) => mcp.port = port,
+                        None => return,
+                    },
+                    ServerKey::McpBind => match self.parse_bind(value) {
+                        Some(ip) => mcp.bind = ip,
+                        None => return,
+                    },
+                    // An empty list is stored as empty and enforced as the
+                    // loopback default (`McpConfig::effective_allowed_hosts`),
+                    // never as "allow every host".
+                    //
+                    // An entry no Host header can match (placeholder text, a
+                    // URL) is refused rather than stored — core's
+                    // `invalid_allowed_host` owns that rule.
+                    ServerKey::McpAllowedHosts => {
+                        match self.parse_list(value, invalid_allowed_host, "a host") {
+                            Some(hosts) => mcp.allowed_hosts = hosts,
+                            None => return,
+                        }
                     }
-                },
-                // Port 0 is a legal port that binds an ephemeral one the
-                // operator cannot predict — useless for a client that has to be
-                // pointed at it — so it is refused here.
-                ServerKey::Port => match value.trim().parse::<u16>() {
-                    Ok(p) if p > 0 => self.config.server.port = p,
-                    _ => {
-                        self.ui_state.status_message = Some((
-                            format!("Not a port: {value} (1-65535)"),
-                            std::time::Instant::now() + std::time::Duration::from_secs(4),
-                        ));
-                        return;
+                    ServerKey::Token => {
+                        let trimmed = value.trim();
+                        // The row never shows the secret, so its editor opens
+                        // empty; submitting that unchanged means "leave it
+                        // alone", not "clear a credential every paired client
+                        // holds".
+                        if trimmed.is_empty() {
+                            return;
+                        }
+                        server.token = Some(trimmed.to_string());
                     }
-                },
-                ServerKey::Token => {
-                    let trimmed = value.trim();
-                    // The row renders a placeholder instead of the secret, so
-                    // submitting it unchanged has to mean "leave it alone" rather
-                    // than "set the token to the literal text `(set)`". Matched
-                    // exactly, not by a leading `(`, so a token that happens to
-                    // start with one is still settable.
-                    if trimmed == TOKEN_SET_PLACEHOLDER || trimmed == TOKEN_UNSET_PLACEHOLDER {
-                        return;
+                    // Each entry must be an origin a browser can send — core's
+                    // `invalid_cors_origin` owns that rule — or it is refused
+                    // rather than stored as one that never matches.
+                    ServerKey::CorsAllowedOrigins => {
+                        match self.parse_list(value, invalid_cors_origin, "an origin") {
+                            Some(origins) => server.cors_allowed_origins = origins,
+                            None => return,
+                        }
                     }
-                    self.config.server.token = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
                 }
-                ServerKey::CorsAllowedOrigins => {
-                    let trimmed = value.trim();
-                    self.config.server.cors_allowed_origins =
-                        if trimmed.is_empty() || trimmed == "(none)" {
-                            Vec::new()
-                        } else {
-                            trimmed
-                                .split(',')
-                                .map(|o| o.trim().to_string())
-                                .filter(|o| !o.is_empty())
-                                .collect()
-                        };
+                if !self.commit_server_tables(server, mcp) {
+                    return;
                 }
-            },
+            }
             // A heading edits nothing. (The Sections, Workspaces and Programs
             // tabs have no rows here: each handles and persists its own edits.)
             SettingKey::None => return,
@@ -1730,10 +1737,54 @@ impl App {
         self.persist_config();
     }
 
+    /// Parse a bind address typed into the settings modal, flashing why on
+    /// failure.
+    fn parse_bind(&mut self, value: &str) -> Option<std::net::IpAddr> {
+        let parsed = value.trim().parse().ok();
+        if parsed.is_none() {
+            self.set_status_message(
+                format!("Not an IP address: {value} (try 127.0.0.1 or 0.0.0.0)"),
+                4,
+            );
+        }
+        parsed
+    }
+
+    /// Parse a listen port typed into the settings modal, flashing why on
+    /// failure. Port 0 is a legal port that binds an ephemeral one the operator
+    /// cannot predict — useless for a client that has to be pointed at it — so
+    /// it is refused.
+    fn parse_port(&mut self, value: &str) -> Option<u16> {
+        match value.trim().parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                self.set_status_message(format!("Not a port: {value} (1-65535)"), 4);
+                None
+            }
+        }
+    }
+
+    /// Parse a comma-separated list typed into the settings modal, refusing
+    /// it (and flashing "Not {noun}: <entry>") if any entry is `invalid`.
+    fn parse_list(
+        &mut self,
+        value: &str,
+        invalid: fn(&str) -> bool,
+        noun: &str,
+    ) -> Option<Vec<String>> {
+        let items = parse_csv_list(value);
+        if let Some(bad) = items.iter().find(|i| invalid(i)) {
+            self.set_status_message(format!("Not {noun}: {bad}"), 4);
+            return None;
+        }
+        Some(items)
+    }
+
     /// Parse the GitLab hostname editor's value (`None` inside = the default
-    /// host). An invalid hostname opens an error dialog and returns `None`.
+    /// host; blank means unset). An invalid hostname opens an error dialog and
+    /// returns `None`.
     pub(super) fn parse_gitlab_hostname_setting(&mut self, value: &str) -> Option<Option<String>> {
-        let hostname = (!value.is_empty() && value != "(default)").then(|| value.to_string());
+        let hostname = non_blank(value).map(|v| v.trim().to_string());
         if let Some(hostname) = hostname.as_deref()
             && let Err(reason) =
                 claude_commander_protocol::hosting::validate_gitlab_hostname(hostname)
@@ -1822,8 +1873,44 @@ impl App {
             ToggleKey::SttPauseMedia => self.config.stt.pause_media = value,
             ToggleKey::TelemetryEnabled => self.config.telemetry.enabled = value,
             ToggleKey::ServerAutoStart => self.config.server.auto_start = value,
+            ToggleKey::McpEnabled => {
+                let mcp = McpConfig {
+                    enabled: value,
+                    ..self.config.mcp.clone()
+                };
+                if !self.commit_server_tables(self.config.server.clone(), mcp) {
+                    return;
+                }
+            }
         }
         self.persist_config();
+    }
+
+    /// Adopt edited `[server]` and `[mcp]` tables, unless together they break a
+    /// rule the server would refuse MCP for at start-up — in which case flash
+    /// why and keep the current ones. Every edit that can create a conflict
+    /// (either port, either token, enabling MCP) comes through here. Only a
+    /// problem the edit *introduces* refuses it, so a hand-edited config that
+    /// already breaks two rules can still be fixed one edit at a time.
+    ///
+    /// The rule and its wording are core's ([`McpConfig::conflicts`]), shared
+    /// with the server's `mcp_preflight`. Only the file's values are checked —
+    /// what this modal edits and saves; `CC_SERVER_*` overrides are checked
+    /// when the server starts, which refuses MCP over a conflict they cause.
+    fn commit_server_tables(&mut self, server: ServerConfig, mcp: McpConfig) -> bool {
+        let current = &self.config.server;
+        let before = self.config.mcp.conflicts(current, current.token.as_deref());
+        if let Some(problem) = mcp
+            .conflicts(&server, server.token.as_deref())
+            .into_iter()
+            .find(|p| !before.contains(p))
+        {
+            self.set_status_message(problem.to_string(), 4);
+            return false;
+        }
+        self.config.server = server;
+        self.config.mcp = mcp;
+        true
     }
 
     /// Re-read the cached config from the service before applying a settings
@@ -2014,14 +2101,10 @@ impl App {
                     KeyCode::Enter => {
                         // Commit the entry's value (the display label and stored
                         // value differ only for the mic picker's device ids).
-                        let chosen = options[*selected].value.clone();
+                        // The unset entry commits as blank, which every
+                        // optional row reads as "unset".
+                        let val = options[*selected].value.clone().unwrap_or_default();
                         let key = state.rows[state.selected_row].key;
-                        // Treat "(auto)" as empty string for apply_settings_edit
-                        let val = if chosen == "(auto)" {
-                            String::new()
-                        } else {
-                            chosen
-                        };
                         state.editing = None;
                         if let SettingKey::Theme(key) = key {
                             if key == ThemeKey::Scope {
@@ -2128,7 +2211,7 @@ impl App {
                     }
                     KeyCode::Enter => {
                         if let Some(row) = state.rows.get(state.selected_row) {
-                            let editor = self.row_editor(row.key, row.text_value());
+                            let editor = self.row_editor(row);
                             state.editing = Some(editor);
                         }
                         self.ui_state.modal = Modal::Settings(state);
@@ -2143,10 +2226,11 @@ impl App {
 
     /// The editor Enter opens on a row outside the Theme tab: an option
     /// picker for an enumerated setting, free text (prefilled with
-    /// `current`, the row's value) otherwise.
-    fn row_editor(&mut self, key: SettingKey, current: &str) -> SettingsEditing {
+    /// the row's value, or nothing over a placeholder) otherwise.
+    fn row_editor(&mut self, row: &SettingsRow) -> SettingsEditing {
         use claude_commander_core::conversation::{DictationSubmit, SpeakScope};
-        match key {
+        let current = row.text_value();
+        match row.key {
             SettingKey::General(GeneralKey::CodeHostProvider) => {
                 // Preselected from config: the row shows the display name,
                 // the options carry the config token.
@@ -2175,46 +2259,39 @@ impl App {
                 current,
             ),
             SettingKey::Voice(VoiceKey::SttInputDevice) => self.input_device_picker(),
-            _ => {
-                let initial = if current == "(auto)" || current == "(none)" {
-                    ""
-                } else {
-                    current
-                };
-                SettingsEditing::TextInput {
-                    value: initial.to_string().into(),
-                }
-            }
+            _ => SettingsEditing::TextInput {
+                value: row.editor_initial_value().to_string().into(),
+            },
         }
     }
 
     /// The microphone picker: each entry shows a friendly label but commits
-    /// the stable device id, with "(default)" first for the system default.
-    /// Refreshes the device cache so the list is current.
+    /// the stable device id. The system default comes first, as a `None`
+    /// value rather than a spelling a device could share. Refreshes the device
+    /// cache so the list is current.
     fn input_device_picker(&mut self) -> SettingsEditing {
         self.refresh_input_devices();
-        let mut options = vec![PickerOption::plain("(default)")];
-        options.extend(self.stt_input_devices.iter().map(|d| PickerOption {
-            label: d.label.clone(),
-            value: d.id.clone(),
-        }));
+        let mut options = vec![PickerOption::unset("(default)")];
+        options.extend(
+            self.stt_input_devices
+                .iter()
+                .map(|d| PickerOption::new(d.label.clone(), d.id.clone())),
+        );
         // Preselect by the stored device id (the row shows the friendly
         // label, so read config directly).
-        let current_id = self
-            .config
-            .stt
-            .input_device
-            .clone()
-            .unwrap_or_else(|| "(default)".into());
+        let current = self.config.stt.input_device.clone();
         // Keep a configured-but-unplugged device selectable so opening the
         // picker doesn't silently reset it.
-        if current_id != "(default)" && !options.iter().any(|o| o.value == current_id) {
-            options.push(PickerOption {
-                label: format!("{current_id} (not connected)"),
-                value: current_id.clone(),
-            });
+        if let Some(id) = &current
+            && !options.iter().any(|o| o.is(id))
+        {
+            options.push(PickerOption::new(
+                format!("{id} (not connected)"),
+                id.clone(),
+            ));
         }
-        option_picker(options, &current_id)
+        let selected = options.iter().position(|o| o.value == current).unwrap_or(0);
+        SettingsEditing::OptionPicker { options, selected }
     }
 
     /// Handle a keypress while the Keybindings search box is focused. Typing
@@ -3782,21 +3859,37 @@ fn format_color(color: ratatui::style::Color) -> String {
 /// An option picker over `options` with the one whose value is `current`
 /// selected (the first if none is).
 fn option_picker(options: Vec<PickerOption>, current: &str) -> SettingsEditing {
-    let selected = options.iter().position(|o| o.value == current).unwrap_or(0);
+    let selected = options.iter().position(|o| o.is(current)).unwrap_or(0);
     SettingsEditing::OptionPicker { options, selected }
 }
 
 fn code_host_options() -> Vec<PickerOption> {
     vec![
-        PickerOption {
-            label: "GitHub".into(),
-            value: "github".into(),
-        },
-        PickerOption {
-            label: "GitLab".into(),
-            value: "gitlab".into(),
-        },
+        PickerOption::new("GitHub", "github"),
+        PickerOption::new("GitLab", "gitlab"),
     ]
+}
+
+/// A comma-separated list setting as shown in its row: the entries, or `None`
+/// for an empty list, which the row shows as its placeholder.
+fn csv_list(items: &[String]) -> Option<String> {
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
+/// An optional free-text row's submitted value, or `None` to unset it. Blank
+/// (empty or whitespace-only) means unset; anything else is kept verbatim.
+fn non_blank(value: &str) -> Option<&str> {
+    (!value.trim().is_empty()).then_some(value)
+}
+
+/// Parse a comma-separated list setting as typed into its row. Blank entries
+/// are dropped, so a blank value is the empty list.
+fn parse_csv_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -3828,9 +3921,21 @@ mod tests {
         let options = code_host_options();
         assert_eq!(options.len(), 2);
         assert_eq!(options[0].label, "GitHub");
-        assert_eq!(options[0].value, "github");
+        assert!(options[0].is("github"));
         assert_eq!(options[1].label, "GitLab");
-        assert_eq!(options[1].value, "gitlab");
+        assert!(options[1].is("gitlab"));
+    }
+
+    #[test]
+    fn csv_lists_round_trip_through_their_row() {
+        assert_eq!(
+            parse_csv_list(" a.example , ,b.example "),
+            ["a.example", "b.example"]
+        );
+        assert!(parse_csv_list("").is_empty());
+        assert_eq!(csv_list(&[]), None);
+        let items = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(parse_csv_list(&csv_list(&items).unwrap()), items);
     }
 
     #[test]

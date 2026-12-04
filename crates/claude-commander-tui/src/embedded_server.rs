@@ -21,6 +21,9 @@ pub enum EmbeddedServerStatus {
         /// The bearer token clients must present, or `None` when authentication
         /// is disabled.
         token: Option<String>,
+        /// Why an enabled MCP listener did not start beside the API, when it
+        /// did not. MCP is optional, so the API serves regardless.
+        mcp_failure: Option<String>,
     },
     /// The listener could not be bound. The TUI runs on regardless.
     Failed {
@@ -54,13 +57,18 @@ impl std::fmt::Debug for EmbeddedServerStatus {
         // do it: a token that survives one `Debug` survives every future one,
         // and whoever adds that `Debug` will not be thinking about this field.
         match self {
-            Self::Listening { url, token } => f
+            Self::Listening {
+                url,
+                token,
+                mcp_failure,
+            } => f
                 .debug_struct("Listening")
                 .field("url", url)
                 .field(
                     "token",
-                    &token.as_ref().map(|_| "<redacted>").unwrap_or("None"),
+                    &claude_commander_core::config::redacted_token(token),
                 )
+                .field("mcp_failure", mcp_failure)
                 .finish(),
             Self::Failed { reason } => f.debug_struct("Failed").field("reason", reason).finish(),
         }
@@ -76,6 +84,7 @@ mod tests {
         let status = EmbeddedServerStatus::Listening {
             url: "http://127.0.0.1:7878".into(),
             token: Some("sekret".into()),
+            mcp_failure: None,
         };
         let rendered = format!("{status:?}");
         assert!(!rendered.contains("sekret"), "token leaked: {rendered}");

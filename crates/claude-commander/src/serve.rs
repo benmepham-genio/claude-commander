@@ -15,11 +15,11 @@ use std::path::Path;
 
 use claude_commander_core::Config;
 use claude_commander_core::api::CommanderService;
-use claude_commander_core::config::ServerConfig;
+use claude_commander_core::config::{McpConfig, ServerConfig, ServerOverrides};
 use claude_commander_server::auth::AuthConfig;
-use claude_commander_server::embed::{self, EmbeddedServer, TokenDecision};
+use claude_commander_server::embed::{self, EmbeddedServer, McpTokenOutcome, TokenDecision};
 use claude_commander_tui::EmbeddedServerStatus;
-use tracing::{info, warn};
+use tracing::warn;
 
 /// Whether this run should serve.
 ///
@@ -38,6 +38,9 @@ pub fn should_serve(auto_start: bool, serve: bool, no_serve: bool) -> bool {
 pub struct ServePlan {
     /// The effective `[server]` settings, with `CC_SERVER_*` applied.
     pub cfg: ServerConfig,
+    /// Which of `cfg`'s values a `CC_SERVER_*` variable supplied, so an MCP
+    /// refusal over one can name it.
+    pub overrides: ServerOverrides,
     /// The authentication policy to serve under.
     pub auth: AuthConfig,
     /// The bearer token, for showing to the operator.
@@ -47,6 +50,9 @@ pub struct ServePlan {
     /// is *not* persisted would change on every launch, which would break every
     /// client the operator had already paired.
     pub persist_token: Option<String>,
+    /// The `[mcp]` settings, with any generated token already persisted and
+    /// mirrored in. The MCP listener only ever runs beside the server.
+    pub mcp: McpConfig,
 }
 
 /// Settle this run's token against already-resolved settings.
@@ -55,8 +61,8 @@ pub struct ServePlan {
 /// but writes nothing. The caller owns the write, and must do it before
 /// constructing the `ConfigStore` so the store's mtime cache does not then see
 /// its own file as an external edit.
-pub fn plan(cfg: ServerConfig) -> ServePlan {
-    let (token, persist_token) = match embed::token_decision(&cfg) {
+pub fn plan(cfg: ServerConfig, overrides: ServerOverrides, mcp: McpConfig) -> ServePlan {
+    let (token, persist_token) = match embed::token_decision(cfg.token.as_deref()) {
         TokenDecision::Existing(t) => (t, None),
         TokenDecision::Generated(t) => (t.clone(), Some(t)),
     };
@@ -65,6 +71,8 @@ pub fn plan(cfg: ServerConfig) -> ServePlan {
         token: Some(token),
         persist_token,
         cfg,
+        overrides,
+        mcp,
     }
 }
 
@@ -100,8 +108,8 @@ pub fn prepare(
     // cheap (figment over one small struct), and the only way it says anything
     // is a genuinely malformed `CC_SERVER_*`, which is worth a log line whether
     // or not this particular run was going to serve.
-    let cfg = match claude_commander_server::config::resolve(config.server.clone()) {
-        Ok(cfg) => cfg,
+    let (cfg, overrides) = match config.server.clone().with_env_overrides() {
+        Ok(resolved) => resolved,
         Err(e) => {
             warn!("[server] config could not be resolved, so not serving: {e}");
             return None;
@@ -113,7 +121,7 @@ pub fn prepare(
     if !should_serve(cfg.auto_start, serve, no_serve) {
         return None;
     }
-    let resolved = plan(cfg);
+    let mut resolved = plan(cfg, overrides, config.mcp.clone());
 
     if let Some(token) = &resolved.persist_token {
         if let Err(e) = claude_commander_core::config::persist_server_token(config_path, token) {
@@ -122,6 +130,18 @@ pub fn prepare(
         }
         config.server.token = Some(token.clone());
     }
+
+    // The MCP token is settled only on a run that serves, for the same reason
+    // as the server token: a user who never serves should never find one in
+    // their config file.
+    // An unsaved token is discarded, so MCP will not start; `start` reports
+    // that beside the API, which still serves.
+    if let McpTokenOutcome::Unsaved(e) = embed::settle_mcp_token(&mut resolved.mcp, config_path) {
+        warn!(
+            "generated MCP token could not be saved to {config_path:?}, so MCP will not start: {e}"
+        );
+    }
+    config.mcp.token = resolved.mcp.token.clone();
 
     Some(resolved)
 }
@@ -132,18 +152,24 @@ pub fn prepare(
 /// server) alongside the status to show in the TUI. A failure is **not** fatal:
 /// the overwhelmingly likely cause is that the port is already taken because a
 /// server is already running, and killing the TUI over that would be absurd.
+/// Nor does an MCP refusal stop the API: MCP is optional, so the API serves and
+/// the status carries the refusal for the TUI to show.
 pub async fn start(
     service: CommanderService,
     plan: ServePlan,
 ) -> (Option<EmbeddedServer>, EmbeddedServerStatus) {
     let ServePlan {
-        cfg, auth, token, ..
+        cfg,
+        overrides,
+        auth,
+        token,
+        mcp,
+        ..
     } = plan;
-    match embed::start(service, &cfg, auth).await {
+    match embed::start(service, &cfg, auth, &mcp, &overrides).await {
         Ok(server) => {
-            let url = server.url();
-            info!("serving the commander API on {url}");
-            (Some(server), EmbeddedServerStatus::Listening { url, token })
+            let status = listening_status(server.url(), token, server.mcp_error());
+            (Some(server), status)
         }
         Err(e) => {
             let reason = e.to_string();
@@ -153,11 +179,30 @@ pub async fn start(
     }
 }
 
+/// The status of a listening API, carrying why MCP did not start beside it
+/// (logged here too, since the TUI's toast is gone in ten seconds).
+fn listening_status(
+    url: String,
+    token: Option<String>,
+    mcp_error: Option<&embed::StartError>,
+) -> EmbeddedServerStatus {
+    let mcp_failure = mcp_error.map(|e| {
+        let reason = e.to_string();
+        warn!("MCP not started: {reason}");
+        reason
+    });
+    EmbeddedServerStatus::Listening {
+        url,
+        token,
+        mcp_failure,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // `prepare` goes through `claude_commander_server::config::resolve`, which
+    // `prepare` goes through `ServerConfig::with_env_overrides`, which
     // reads `CC_SERVER_*` from the real process environment. These tests
     // therefore assume none are set — true in CI and under `verify.sh` — and is
     // why none of them try to *exercise* the env layer, which would make its
@@ -183,7 +228,7 @@ mod tests {
             token: Some("configured".into()),
             ..Default::default()
         };
-        let plan = plan(base);
+        let plan = plan(base, ServerOverrides::default(), McpConfig::default());
         assert_eq!(plan.token.as_deref(), Some("configured"));
         assert!(
             plan.persist_token.is_none(),
@@ -195,7 +240,11 @@ mod tests {
     /// token each paired client is holding.
     #[test]
     fn a_generated_token_is_flagged_for_persistence() {
-        let plan = plan(ServerConfig::default());
+        let plan = plan(
+            ServerConfig::default(),
+            ServerOverrides::default(),
+            McpConfig::default(),
+        );
         let token = plan.token.clone().expect("a token is always resolved");
         assert_eq!(plan.persist_token.as_deref(), Some(token.as_str()));
         assert_eq!(token.len(), 64);
@@ -206,7 +255,11 @@ mod tests {
     /// has no way to make that choice deliberate.
     #[test]
     fn the_embedded_server_always_requires_a_token() {
-        let plan = plan(ServerConfig::default());
+        let plan = plan(
+            ServerConfig::default(),
+            ServerOverrides::default(),
+            McpConfig::default(),
+        );
         assert!(matches!(plan.auth, AuthConfig::Token(_)));
     }
 
@@ -300,6 +353,64 @@ mod tests {
         assert!(prepare(&mut config, &path, false, true).is_none());
         assert!(config.server.token.is_none());
         assert!(!std::fs::read_to_string(&path).unwrap().contains("token"));
+    }
+
+    /// An MCP token that could not be saved is never kept — not even on
+    /// loopback, where it used to be kept for the run but shown nowhere — and
+    /// the API is still served; `embed::start` then reports MCP as not started.
+    #[test]
+    fn prepare_never_keeps_an_unsaved_mcp_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let path = blocker.join("config.toml");
+        let mut config = Config {
+            server: ServerConfig {
+                auto_start: true,
+                ..Default::default()
+            },
+            mcp: McpConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(config.mcp.bind.is_loopback());
+
+        let plan = prepare(&mut config, &path, false, false).expect("the API is still served");
+        assert!(
+            plan.mcp.token.is_none(),
+            "an unseen MCP token must not be kept"
+        );
+        assert!(config.mcp.token.is_none());
+    }
+
+    /// The TUI path: an MCP refusal beside a listening API is carried in the
+    /// `Listening` status (which the TUI toasts), not turned into `Failed`.
+    #[test]
+    fn an_mcp_refusal_is_reported_beside_a_listening_api() {
+        let status = listening_status(
+            "http://127.0.0.1:7878".into(),
+            Some("t".into()),
+            Some(&embed::StartError::McpTokenMissing),
+        );
+        match status {
+            EmbeddedServerStatus::Listening {
+                url, mcp_failure, ..
+            } => {
+                assert_eq!(url, "http://127.0.0.1:7878");
+                let reason = mcp_failure.expect("the MCP refusal is carried");
+                assert!(reason.contains("[mcp] token is not set"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            listening_status("u".into(), None, None),
+            EmbeddedServerStatus::Listening {
+                mcp_failure: None,
+                ..
+            }
+        ));
     }
 
     /// An unwritable config file must not stop the server: the token is simply

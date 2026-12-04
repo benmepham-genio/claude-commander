@@ -84,7 +84,8 @@ In the TUI:
 - `?` — show help, `,` — open settings, `q` — quit
 
 See the full [keyboard shortcuts](#keyboard-shortcuts) below, and the
-[Usage guide](docs/usage.md) for CLI commands, PR stacks, and AI summaries.
+[Usage guide](docs/usage.md) for CLI commands, PR stacks, and AI summaries. To ask
+Claude about your sessions (including by voice), see [MCP](docs/mcp.md).
 
 ## Reference
 

@@ -24,11 +24,11 @@ pub const DEFAULT_MAX_CONCURRENT: usize = 16;
 /// Default command timeout
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Tries `create_session` makes when it catches the tmux server mid-shutdown,
-/// and the pause between them. A server exits within milliseconds of losing
-/// its last session, so 10 × 50ms is ample.
-const CREATE_SESSION_ATTEMPTS: u32 = 10;
-const CREATE_SESSION_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Tries [`TmuxExecutor::execute_past_server_exit`] makes when it catches the
+/// tmux server mid-shutdown, and the pause between them. A server exits within
+/// milliseconds of losing its last session, so 10 × 50ms is ample.
+const SERVER_EXIT_ATTEMPTS: u32 = 10;
+const SERVER_EXIT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Async tmux command executor
 ///
@@ -146,9 +146,40 @@ impl TmuxExecutor {
         }
     }
 
+    /// [`Self::execute`], retried briefly while the tmux server is shutting down.
+    ///
+    /// `kill-session` on a server's last session returns while that server is
+    /// still exiting, and a command that connects in that window fails with
+    /// "server exited unexpectedly" (see [`stderr_means_server_exiting`]) instead
+    /// of running. The server signals nothing a client could await, so this
+    /// polls: once it has gone, the next attempt gets a real answer (or starts a
+    /// fresh server, for a command chain beginning `start-server`). Any other
+    /// failure, or one that outlasts the retries, is returned as is.
+    async fn execute_past_server_exit(&self, args: &[&str]) -> Result<String> {
+        let mut attempt = 1;
+        loop {
+            match self.execute(args).await {
+                Err(crate::error::Error::Tmux(TmuxError::CommandFailed { stderr, .. }))
+                    if stderr_means_server_exiting(&stderr) && attempt < SERVER_EXIT_ATTEMPTS =>
+                {
+                    debug!(attempt, ?args, "tmux server was exiting; retrying");
+                    tokio::time::sleep(SERVER_EXIT_RETRY_DELAY).await;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Check if a tmux session exists
     pub async fn session_exists(&self, session_name: &str) -> Result<bool> {
-        let result = self.execute(&["has-session", "-t", session_name]).await;
+        // Past a server exit: a probe straight after the server's last session
+        // was killed (every revive path probes first) otherwise reports "server
+        // exited unexpectedly" rather than an answer. Pinned by the integration
+        // test `probing_the_only_session_survives_server_shutdown`.
+        let result = self
+            .execute_past_server_exit(&["has-session", "-t", session_name])
+            .await;
         match result {
             Ok(_) => Ok(true),
             // `has-session` exits non-zero both when the session is genuinely
@@ -229,32 +260,11 @@ impl TmuxExecutor {
             args.push(cmd);
         }
 
-        // `kill-session` on a server's last session returns while that server
-        // is still shutting down, so a recreate straight after it (every
-        // restart path) can connect to the dying server and fail with "server
-        // exited unexpectedly". Once it has gone, `start-server` starts a fresh
-        // one, so retry briefly. Pinned by the integration test
+        // A recreate straight after the server's last session was killed (every
+        // restart path) can reach the dying server; once it has gone,
+        // `start-server` starts a fresh one. Pinned by the integration test
         // `recreating_the_only_session_survives_server_shutdown`.
-        let mut attempt = 1;
-        loop {
-            match self.execute(&args).await {
-                Err(crate::error::Error::Tmux(TmuxError::CommandFailed { stderr, .. }))
-                    if stderr_means_server_exiting(&stderr)
-                        && attempt < CREATE_SESSION_ATTEMPTS =>
-                {
-                    debug!(
-                        attempt,
-                        "tmux server was exiting during new-session; retrying"
-                    );
-                    tokio::time::sleep(CREATE_SESSION_RETRY_DELAY).await;
-                    attempt += 1;
-                }
-                result => {
-                    result?;
-                    break;
-                }
-            }
-        }
+        self.execute_past_server_exit(&args).await?;
 
         // Enable mouse support so scroll wheel enters copy mode for scrollback
         self.execute(&["set-option", "-t", session_name, "mouse", "on"])

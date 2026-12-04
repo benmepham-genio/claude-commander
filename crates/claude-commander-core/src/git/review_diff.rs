@@ -9,13 +9,13 @@
 //! resolution, the untracked-file half), reading blobs, git-LFS pointer
 //! reclassification, and image MIME sniffing.
 
-use crate::git::git_command;
+use crate::git::{git_command, git_command_c_locale};
 use std::path::Path;
 use std::process::Stdio;
 
 use tracing::warn;
 
-use super::diff::untracked_patch_and_count;
+use super::diff::{list_untracked, untracked_patch_of};
 use crate::error::{GitError, Result};
 
 /// A composed review diff, plus whether it is the diff the caller actually
@@ -30,11 +30,31 @@ pub struct ComposedDiff {
     /// (everything already committed on the branch is missing from it), so a
     /// file's absence proves nothing.
     pub degraded_to_head: bool,
-    /// `false` when the untracked-file half of the composition was incomplete
-    /// (git couldn't enumerate them, or a per-file diff failed to spawn — seen
-    /// under fd pressure on noisy worktrees), so a file that really is there can
-    /// be missing from `raw`.
-    pub untracked_complete: bool,
+    /// Whether the untracked-file half of the composition has every untracked
+    /// file in it, and if not, why not. Anything but
+    /// [`UntrackedCoverage::Complete`] means a file that really is there can be
+    /// missing from `raw`.
+    pub untracked: UntrackedCoverage,
+}
+
+/// How much of a worktree's untracked files a composition holds. The two ways
+/// to fall short are kept apart because they mean different things to a
+/// reader: files left out *on purpose* to stay within a byte budget, versus
+/// files git failed on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UntrackedCoverage {
+    /// Every untracked file is in the diff.
+    Complete,
+    /// Diffing stopped at the caller's byte budget; the files after it were
+    /// never attempted.
+    OverBudget,
+    /// git could not enumerate the untracked files, or failed on at least one
+    /// (a spawn failure under fd pressure, or e.g. exit 128 on an unreadable
+    /// file). Wins over [`Self::OverBudget`] when both happened, since files
+    /// that could not be read stay unreadable however large the budget. The
+    /// default, so nothing is taken to be whole until shown to be.
+    #[default]
+    Failed,
 }
 
 impl ComposedDiff {
@@ -47,7 +67,7 @@ impl ComposedDiff {
     /// keyed on a file (review comments, reviewed marks) must check this first or
     /// a transient git hiccup silently destroys the user's review.
     pub fn absence_is_authoritative(&self) -> bool {
-        !self.degraded_to_head && self.untracked_complete
+        !self.degraded_to_head && self.untracked == UntrackedCoverage::Complete
     }
 }
 
@@ -67,40 +87,33 @@ impl ComposedDiff {
 /// reviewed marks) against it, so a swallowed git failure would silently delete
 /// the user's review feedback.
 pub async fn compose_review_diff(worktree: &Path, base: &str) -> Result<ComposedDiff> {
-    let target = diff_target(worktree, base).await;
+    compose_review_diff_within(worktree, base, None).await
+}
 
+/// [`compose_review_diff`] for a caller that will cut the result to `budget`
+/// bytes anyway (`None` is no budget): once the composition reaches that size,
+/// no further untracked file is diffed (the tracked half is always whole). The
+/// result is then marked incomplete, so it must never be used to prune per-file
+/// review state.
+pub async fn compose_review_diff_within(
+    worktree: &Path,
+    base: &str,
+    budget: Option<usize>,
+) -> Result<ComposedDiff> {
     // Force standard `a/`/`b/` prefixes so the parser is independent of the
     // user's `diff.mnemonicPrefix` config (which would emit `i/`/`w/`/`c/`).
-    let git_diff = async |rev: &str| {
-        git_command()
-            .current_dir(worktree)
-            .args(["diff", "--src-prefix=a/", "--dst-prefix=b/", rev])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| GitError::DiffFailed(e.to_string()))
-    };
+    let (tracked, listing) = tokio::join!(
+        diff_against_base(worktree, base, &["--src-prefix=a/", "--dst-prefix=b/"]),
+        list_untracked(worktree),
+    );
+    let (mut diff, degraded_to_head) = tracked?;
 
-    let diff_out = git_diff(&target).await?;
-    let (mut diff, degraded_to_head) = if diff_out.status.success() {
-        (String::from_utf8_lossy(&diff_out.stdout).to_string(), false)
-    } else {
-        // `base`/`target` unresolvable — degrade to working-tree-vs-HEAD.
-        let head = git_diff("HEAD").await?;
-        if !head.status.success() {
-            // Not a resolvable-base problem: git itself can't diff this
-            // worktree. Fail loudly rather than reporting "no changes".
-            return Err(GitError::DiffFailed(
-                String::from_utf8_lossy(&head.stderr).trim().to_string(),
-            )
-            .into());
-        }
-        (String::from_utf8_lossy(&head.stdout).to_string(), true)
-    };
-
-    let untracked = untracked_patch_and_count(worktree).await;
+    let untracked = untracked_patch_of(
+        worktree,
+        listing,
+        budget.map(|b| b.saturating_sub(diff.len())),
+    )
+    .await;
     if !untracked.patch.is_empty() {
         if !diff.is_empty() && !diff.ends_with('\n') {
             diff.push('\n');
@@ -111,8 +124,53 @@ pub async fn compose_review_diff(worktree: &Path, base: &str) -> Result<Composed
     Ok(ComposedDiff {
         raw: diff,
         degraded_to_head,
-        untracked_complete: untracked.complete,
+        untracked: untracked.coverage,
     })
+}
+
+/// `git diff <args> <target>`, where `target` is [`diff_target`] of `base`,
+/// degrading to `HEAD` when that fails (`base` unresolvable): its stdout, and
+/// whether it degraded. Errors when the `HEAD` fallback fails too, since git
+/// itself cannot diff this worktree.
+///
+/// The one place a review diff's base is resolved, so the composition and the
+/// diffstat summary ([`super::diff_stat_summary`]) cannot pick different ones.
+pub(crate) async fn diff_against_base(
+    worktree: &Path,
+    base: &str,
+    args: &[&str],
+) -> Result<(String, bool)> {
+    let target = diff_target(worktree, base).await;
+    // The C locale because `--stat`'s summary line is parsed as English text
+    // (`super::diff_stat_summary`).
+    let git_diff = async |rev: &str| {
+        git_command_c_locale()
+            .current_dir(worktree)
+            .arg("diff")
+            .args(args)
+            .arg(rev)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| GitError::DiffFailed(e.to_string()))
+    };
+
+    let out = git_diff(&target).await?;
+    if out.status.success() {
+        return Ok((String::from_utf8_lossy(&out.stdout).to_string(), false));
+    }
+    // `base`/`target` unresolvable — degrade to working-tree-vs-HEAD.
+    let head = git_diff("HEAD").await?;
+    if !head.status.success() {
+        // Not a resolvable-base problem: git itself can't diff this
+        // worktree. Fail loudly rather than reporting "no changes".
+        return Err(
+            GitError::DiffFailed(String::from_utf8_lossy(&head.stderr).trim().to_string()).into(),
+        );
+    }
+    Ok((String::from_utf8_lossy(&head.stdout).to_string(), true))
 }
 
 /// Resolve the diff base for a PR target branch, preferring the
@@ -1284,6 +1342,48 @@ index 0000000..2222222
         assert!(composed.degraded_to_head);
     }
 
+    /// A budgeted composition stops diffing untracked files once it is full —
+    /// so a capped reader does not spawn a git process per file it will throw
+    /// away — and says it is incomplete, so it can never drive pruning.
+    #[tokio::test]
+    async fn a_budgeted_composition_stops_diffing_untracked_files_once_full() {
+        let tmp = init_repo().await;
+        let p = tmp.path();
+        fs::write(p.join("file.txt"), "v1\n").unwrap();
+        git(p, &["add", "."]).await;
+        git(p, &["commit", "-q", "-m", "A"]).await;
+        fs::write(p.join("file.txt"), "v2\n").unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(p.join(name), "new\n").unwrap();
+        }
+
+        let whole = compose_review_diff(p, "HEAD").await.unwrap();
+        assert_eq!(whole.raw.matches("new file mode").count(), 3);
+        assert_eq!(whole.untracked, UntrackedCoverage::Complete);
+
+        // The tracked half alone fills the budget: no untracked file is diffed.
+        let tracked_only = compose_review_diff_within(p, "HEAD", Some(1))
+            .await
+            .unwrap();
+        assert!(tracked_only.raw.contains("+v2"), "{}", tracked_only.raw);
+        assert!(!tracked_only.raw.contains("new file mode"));
+        assert_eq!(tracked_only.untracked, UntrackedCoverage::OverBudget);
+
+        // Room for the tracked half and a little more: one untracked file, then stop.
+        let budget = tracked_only.raw.len() + 1;
+        let partial = compose_review_diff_within(p, "HEAD", Some(budget))
+            .await
+            .unwrap();
+        assert_eq!(partial.raw.matches("new file mode").count(), 1);
+        assert_eq!(partial.untracked, UntrackedCoverage::OverBudget);
+
+        // A budget the whole composition fits in changes nothing.
+        let roomy = compose_review_diff_within(p, "HEAD", Some(1 << 20))
+            .await
+            .unwrap();
+        assert_eq!(roomy, whole);
+    }
+
     #[tokio::test]
     async fn resolvable_base_is_not_marked_degraded() {
         let tmp = init_repo().await;
@@ -1328,17 +1428,27 @@ index 0000000..2222222
 
         // A healthy composition can be trusted to prove a file's absence...
         let composed = compose_review_diff(p, "HEAD").await.unwrap();
-        assert!(composed.untracked_complete);
+        assert_eq!(composed.untracked, UntrackedCoverage::Complete);
         assert!(composed.absence_is_authoritative());
 
         // ...but an untracked half that couldn't even be enumerated cannot: the
         // files it would have contributed are missing from `raw` yet present on
         // disk, which is indistinguishable from "reverted" to a pruning caller.
-        let patch = crate::git::diff::untracked_patch_and_count(Path::new(
-            "/definitely/not/a/worktree/anywhere",
-        ))
+        let patch = crate::git::diff::untracked_patch_and_count(
+            Path::new("/definitely/not/a/worktree/anywhere"),
+            None,
+        )
         .await;
-        assert!(!patch.complete);
+        assert_eq!(patch.coverage, UntrackedCoverage::Failed);
+        for untracked in [UntrackedCoverage::Failed, UntrackedCoverage::OverBudget] {
+            assert!(
+                !ComposedDiff {
+                    untracked,
+                    ..Default::default()
+                }
+                .absence_is_authoritative()
+            );
+        }
 
         // An untracked file git can enumerate but not read is the nastier case:
         // `git diff --no-index` spawns fine and exits 128 ("cannot hash") with an
@@ -1346,12 +1456,12 @@ index 0000000..2222222
         // perfectly successful.
         let unreadable = p.join("unreadable.txt");
         fs::write(&unreadable, "secret\n").unwrap();
-        let mut perms = fs::metadata(&unreadable).unwrap().permissions();
-        perms.set_mode(0o000);
-        fs::set_permissions(&unreadable, perms).unwrap();
+        if !crate::test_fs::chmod_denies_access(&unreadable, 0o000) {
+            return;
+        }
 
-        let patch = crate::git::diff::untracked_patch_and_count(p).await;
-        let complete = patch.complete;
+        let patch = crate::git::diff::untracked_patch_and_count(p, None).await;
+        let coverage = patch.coverage;
         let patch_text = patch.patch.clone();
         // Restore before asserting so a failure can't leave the TempDir
         // undeletable.
@@ -1363,18 +1473,46 @@ index 0000000..2222222
             !patch_text.contains("unreadable.txt"),
             "precondition: the unreadable file should be missing from the patch"
         );
-        assert!(
-            !complete,
+        assert_eq!(
+            coverage,
+            UntrackedCoverage::Failed,
             "a file git failed to diff must mark the patch incomplete, or pruning \
              will treat it as reverted and delete its comments"
         );
-        assert!(
-            !ComposedDiff {
-                untracked_complete: false,
-                ..Default::default()
-            }
-            .absence_is_authoritative()
-        );
+    }
+
+    /// A failed file outranks the budget: when one untracked file could not be
+    /// read and the budget then cut the rest, the composition reports the
+    /// failure, since that file would stay missing however large the budget —
+    /// it was not left out "for length".
+    #[tokio::test]
+    async fn a_failed_untracked_file_outranks_the_budget() {
+        let tmp = init_repo().await;
+        let p = tmp.path();
+        fs::write(p.join("file.txt"), "v1\n").unwrap();
+        git(p, &["add", "."]).await;
+        git(p, &["commit", "-q", "-m", "A"]).await;
+        // `ls-files` lists in name order, and the diffs come back in that
+        // order: the unreadable file fails, `b` fills the budget, `c` is cut.
+        let unreadable = p.join("a-unreadable.txt");
+        fs::write(&unreadable, "secret\n").unwrap();
+        fs::write(p.join("b.txt"), "new\n").unwrap();
+        fs::write(p.join("c.txt"), "new\n").unwrap();
+        if !crate::test_fs::chmod_denies_access(&unreadable, 0o000) {
+            return;
+        }
+
+        let both = crate::git::diff::untracked_patch_and_count(p, Some(1)).await;
+        let readable_only = {
+            let mut perms = fs::metadata(&unreadable).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&unreadable, perms).unwrap();
+            crate::git::diff::untracked_patch_and_count(p, Some(1)).await
+        };
+
+        assert!(!both.patch.contains("c.txt"), "{}", both.patch);
+        assert_eq!(both.coverage, UntrackedCoverage::Failed);
+        assert_eq!(readable_only.coverage, UntrackedCoverage::OverBudget);
     }
 
     #[tokio::test]
@@ -1531,24 +1669,15 @@ index 0000000..2222222
         git(p, &["commit", "-q", "-m", "C"]).await;
         git(p, &["checkout", "-q", "feature"]).await;
 
-        // Through the merge-base the stat counts only feature's own change.
-        let target = diff_target(p, "main").await;
-        let stat = crate::git::diff_stat_summary(p, &target)
+        // Given the branch, the stat goes through the merge-base itself and
+        // counts only feature's own change — not main's diverging commit as
+        // well, which diffing the raw branch tip would add as a deletion.
+        let stat = crate::git::diff_stat_summary(p, "main")
             .await
             .expect("non-empty stat");
         assert!(
             stat.contains("1 file changed"),
             "merge-base stat should count only feature's change: {stat}"
-        );
-
-        // Diffing the raw (diverged) branch tip also counts main's commit as a
-        // deletion — the inflated count the merge-base routing avoids.
-        let raw = crate::git::diff_stat_summary(p, "main")
-            .await
-            .expect("non-empty stat");
-        assert!(
-            raw.contains("2 files changed"),
-            "raw-base stat should be inflated by main's divergence: {raw}"
         );
     }
 

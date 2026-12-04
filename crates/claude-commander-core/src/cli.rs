@@ -2,7 +2,8 @@
 //!
 //! Everything here serves the `claude-commander` binary's subcommand output and
 //! confirmation prompts: JSON/human formatting of sessions and status, and the
-//! `delete` command's `--force`/TTY guard. Shared session resolution lives in
+//! `delete` command's `--force`/TTY guard, and how a session lookup or an
+//! attach ends a one-shot command. Shared session resolution lives in
 //! [`crate::session::lookup`], not here.
 
 use chrono::{DateTime, Utc};
@@ -19,6 +20,69 @@ use crate::git::DEV_NULL;
 use crate::git::{FileDiff, FileStatus, PrState, ReviewDecision, effective_pr_state};
 use crate::reviewed::{FileSelection, SetReviewedOutcome, resolve_selection};
 use crate::session::{AgentState, WorktreeSession};
+use crate::tmux::AttachResult;
+
+/// The hint printed after a session query that resolved to no one session.
+pub const LIST_HINT: &str = "Use 'claude-commander list' to see available sessions.";
+
+/// A one-shot command's failure, decided here and acted on by the binary,
+/// which prints `message` to stderr and exits with `code`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliExit {
+    pub message: String,
+    pub code: i32,
+}
+
+impl CliExit {
+    /// A failure that exits 1.
+    pub fn failure(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: 1,
+        }
+    }
+}
+
+/// Decide a one-shot command's session lookup: the session it found, or the
+/// exit for a miss or a query matching several sessions (naming the
+/// candidates). Any other failure propagates as the error it was.
+pub fn session_lookup_exit<T>(
+    lookup: crate::Result<Option<T>>,
+    query: &str,
+) -> crate::Result<Result<T, CliExit>> {
+    let why = match lookup {
+        Ok(Some(found)) => return Ok(Ok(found)),
+        Ok(None) => format!("Session not found: {query}"),
+        Err(crate::Error::Session(e @ SessionError::Ambiguous { .. })) => e.to_string(),
+        Err(e) => return Err(e),
+    };
+    Ok(Err(CliExit::failure(format!("{why}\n{LIST_HINT}"))))
+}
+
+/// Decide how a CLI attach (local or remote) ends the command: `Ok` with the
+/// message to log when the session was left (detached, or it ended), or the
+/// exit when it failed. A failure to reach a session at all — a miss, or an
+/// ambiguous query such as a remote server's 409 — is a failed command, as is
+/// an error mid-attach.
+pub fn attach_exit<E: std::fmt::Display>(
+    result: Result<AttachResult, E>,
+) -> Result<&'static str, CliExit> {
+    match result {
+        Ok(
+            AttachResult::Detached
+            | AttachResult::SwitchToShell
+            | AttachResult::SwitchToReview
+            | AttachResult::OpenEditor
+            // The CLI attach sets `switcher_enabled: false`, so Ctrl+Space
+            // reaches the pane and this never fires; it is here so adding a
+            // frontend-serviced result can't silently fall through.
+            | AttachResult::OpenSwitcher,
+        ) => Ok("Detached from session"),
+        Ok(AttachResult::SessionEnded) => Ok("Session ended"),
+        Ok(AttachResult::Error(e)) => Err(CliExit::failure(format!("Attach error: {e}"))),
+        Err(e) => Err(CliExit::failure(format!("Failed to attach: {e}"))),
+    }
+}
 
 /// What the `delete` command should do before mutating, given the `--force`
 /// flag and whether stdin is an interactive terminal.
@@ -529,6 +593,95 @@ mod tests {
     use super::*;
     use crate::session::{Project, ProjectId, SessionStatus, WorktreeSession};
     use std::path::PathBuf;
+
+    // -- session_lookup_exit / attach_exit --
+
+    #[test]
+    fn a_found_session_is_returned() {
+        assert_eq!(session_lookup_exit(Ok(Some(7)), "q").unwrap(), Ok(7));
+    }
+
+    #[test]
+    fn a_missing_session_exits_1_naming_the_query() {
+        let exit = session_lookup_exit::<()>(Ok(None), "fix-auth")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(exit.code, 1);
+        assert_eq!(
+            exit.message,
+            format!("Session not found: fix-auth\n{LIST_HINT}")
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_session_exits_1_naming_the_candidates() {
+        use crate::error::{SessionCandidate, SessionError};
+        let id = crate::session::SessionId::new();
+        let err = SessionError::Ambiguous {
+            query: "dup".into(),
+            candidates: vec![SessionCandidate {
+                id,
+                title: "dup".into(),
+            }],
+        };
+        let exit = session_lookup_exit::<()>(Err(err.into()), "dup")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(exit.code, 1);
+        assert!(
+            exit.message.starts_with("\"dup\" matches 1 sessions: "),
+            "the session error itself, without the hierarchy's prefix: {}",
+            exit.message
+        );
+        assert!(exit.message.contains(&id.as_uuid().to_string()));
+        assert!(exit.message.ends_with(LIST_HINT), "{}", exit.message);
+    }
+
+    #[test]
+    fn any_other_lookup_failure_propagates() {
+        let err = crate::error::SessionError::NotFound(crate::session::SessionId::new());
+        assert!(session_lookup_exit::<()>(Err(err.into()), "q").is_err());
+    }
+
+    #[test]
+    fn leaving_an_attached_session_exits_cleanly() {
+        for result in [
+            AttachResult::Detached,
+            AttachResult::SwitchToShell,
+            AttachResult::SwitchToReview,
+            AttachResult::OpenEditor,
+            AttachResult::OpenSwitcher,
+        ] {
+            assert_eq!(
+                attach_exit(Ok::<_, String>(result)),
+                Ok("Detached from session")
+            );
+        }
+        assert_eq!(
+            attach_exit(Ok::<_, String>(AttachResult::SessionEnded)),
+            Ok("Session ended")
+        );
+    }
+
+    #[test]
+    fn an_attach_error_exits_1() {
+        assert_eq!(
+            attach_exit(Ok::<_, String>(AttachResult::Error("pty".into()))),
+            Err(CliExit::failure("Attach error: pty"))
+        );
+    }
+
+    #[test]
+    fn an_attach_that_never_reached_a_session_exits_1() {
+        // A miss or an ambiguous query (a remote server's 409) is a failed
+        // command, not a quiet detach.
+        assert_eq!(
+            attach_exit::<&str>(Err("\"ab\" matches 2 sessions")),
+            Err(CliExit::failure(
+                "Failed to attach: \"ab\" matches 2 sessions"
+            ))
+        );
+    }
 
     fn make_project(name: &str) -> Project {
         Project::new(name, PathBuf::from("/tmp/repo"), "main")

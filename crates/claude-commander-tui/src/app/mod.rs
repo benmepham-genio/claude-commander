@@ -1064,6 +1064,13 @@ pub struct SettingsRow {
     /// has no value of its own, so it is drawn dim with this note. `None` for
     /// a value set in the scope being edited (Theme tab only).
     pub inherited_from: Option<&'static str>,
+    /// The `Text` value is a placeholder standing in for "nothing set" —
+    /// `(auto)`, `(none)`, `(set)` over a hidden token — rather than a value.
+    /// The editor opens empty on such a row, so typing replaces the
+    /// placeholder instead of appending to it. Set where the row is built
+    /// ([`Self::optional_text`]), never inferred from the text, so a real value
+    /// that happens to look like a placeholder is edited as itself.
+    pub placeholder: bool,
 }
 
 impl SettingsRow {
@@ -1076,6 +1083,36 @@ impl SettingsRow {
             kind: SettingsRowKind::Text(value.into()),
             color_swatch: None,
             inherited_from: None,
+            placeholder: false,
+        }
+    }
+
+    /// A free-text row for an optional value: the value, or `placeholder`
+    /// (flagged as one) when there is none.
+    pub fn optional_text(
+        label: impl Into<String>,
+        value: Option<impl Into<String>>,
+        placeholder: impl Into<String>,
+        key: impl TextRowKey,
+    ) -> Self {
+        let is_placeholder = value.is_none();
+        Self {
+            placeholder: is_placeholder,
+            ..Self::text(
+                label,
+                value.map_or_else(|| placeholder.into(), Into::into),
+                key,
+            )
+        }
+    }
+
+    /// The string the text editor starts with: the value, or nothing over a
+    /// placeholder.
+    pub fn editor_initial_value(&self) -> &str {
+        if self.placeholder {
+            ""
+        } else {
+            self.text_value()
         }
     }
 
@@ -1087,6 +1124,7 @@ impl SettingsRow {
             kind: SettingsRowKind::Toggle(on),
             color_swatch: None,
             inherited_from: None,
+            placeholder: false,
         }
     }
 
@@ -1098,6 +1136,7 @@ impl SettingsRow {
             kind: SettingsRowKind::Header,
             color_swatch: None,
             inherited_from: None,
+            placeholder: false,
         }
     }
 
@@ -1119,6 +1158,7 @@ impl SettingsRow {
             kind: SettingsRowKind::Text(value.into()),
             color_swatch: Some(color),
             inherited_from: None,
+            placeholder: false,
         }
     }
 
@@ -1166,20 +1206,42 @@ pub enum SettingsEditing {
 /// only when the display text isn't the stored value — e.g. a microphone's
 /// friendly name (label) versus its stable device id (value). For simple enum
 /// pickers use [`PickerOption::plain`], where the two are the same.
+///
+/// A `None` value is the "nothing set" entry (the microphone's system
+/// default), typed rather than spelled: a real value that happens to read like
+/// a placeholder — a device whose id is `(default)` — is still that value.
 #[derive(Debug, Clone)]
 pub struct PickerOption {
     pub label: String,
-    pub value: String,
+    pub value: Option<String>,
 }
 
 impl PickerOption {
+    /// A picker entry committing `value` while showing `label`.
+    pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: Some(value.into()),
+        }
+    }
+
     /// A picker entry whose committed value is the same as its display label.
     pub fn plain(text: impl Into<String>) -> Self {
         let text = text.into();
+        Self::new(text.clone(), text)
+    }
+
+    /// The entry that unsets the setting, shown as `label`.
+    pub fn unset(label: impl Into<String>) -> Self {
         Self {
-            label: text.clone(),
-            value: text,
+            label: label.into(),
+            value: None,
         }
+    }
+
+    /// Whether this entry commits `value`.
+    pub fn is(&self, value: &str) -> bool {
+        self.value.as_deref() == Some(value)
     }
 }
 
@@ -2405,13 +2467,21 @@ impl App {
     ///
     /// A failure also raises a toast, because the chip has to stay short enough
     /// not to evict the action buttons — so the chip says *that* it failed and
-    /// the toast says why.
+    /// the toast says why. So does an MCP listener that could not start beside
+    /// a listening server: the chip shows the API, which is serving.
     pub fn set_embedded_server(&mut self, status: crate::EmbeddedServerStatus) {
-        if let crate::EmbeddedServerStatus::Failed { reason } = &status {
-            self.ui_state.status_message = Some((
-                format!("Server not started: {reason}"),
-                Instant::now() + Duration::from_secs(10),
-            ));
+        let toast = match &status {
+            crate::EmbeddedServerStatus::Failed { reason } => {
+                Some(format!("Server not started: {reason}"))
+            }
+            crate::EmbeddedServerStatus::Listening {
+                mcp_failure: Some(reason),
+                ..
+            } => Some(format!("MCP not started: {reason}")),
+            crate::EmbeddedServerStatus::Listening { .. } => None,
+        };
+        if let Some(toast) = toast {
+            self.set_status_message(toast, 10);
         }
         self.ui_state.embedded_server = Some(status);
     }

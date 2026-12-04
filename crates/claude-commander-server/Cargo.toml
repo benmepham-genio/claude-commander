@@ -23,6 +23,9 @@ name = "claude-commander-server"
 path = "src/main.rs"
 
 [dependencies]
+# Pure client logic shared with the TUI and the Flutter client: the session
+# editor's model/plan for the snapshot routes, and session-name resolution and
+# activity classification for the MCP tools.
 claude-commander-viewmodel = { path = "../claude-commander-viewmodel" }
 # The server never does host audio I/O — playback/capture is the client's job —
 # so drop core's default `audio` feature and its ALSA-linked rodio/cpal/hound.
@@ -44,15 +47,21 @@ axum-server = { version = "0.8", features = ["tls-rustls"], optional = true }
 rust-embed = "8"
 mime_guess = "2"
 
-# Configuration (layered: defaults -> [server] table -> CLI flags)
-figment = { version = "0.10", features = ["toml", "env"] }
-
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 # Random bearer-token generation (auto-generated token on first run)
 uuid = { version = "1.23", features = ["v4"] }
+
+# MCP listener (behind the default-on `mcp` feature; see src/mcp/). Pinned
+# exactly: rmcp moves fast across majors, and the transport's Host/session
+# behaviour is load-bearing for the tunnel deployment documented in docs/mcp.md.
+rmcp = { version = "=3.12.1", optional = true, default-features = false, features = [
+    "server",
+    "macros",
+    "transport-streamable-http-server",
+] }
 
 # Error handling
 thiserror = { workspace = true }
@@ -65,8 +74,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.6", features = ["derive"] }
 
 [features]
-default = []
+# `mcp` is on by default but opt-out: `default-features = false` drops the MCP
+# listener and its rmcp dependency entirely. Whether it *runs* is `[mcp] enabled`.
+default = ["mcp"]
 tls = ["dep:axum-server"]
+mcp = ["dep:rmcp"]
 
 [dev-dependencies]
 # Shared hermetic-server + git/tmux harness for the integration tests. This is a
@@ -79,6 +91,8 @@ tempfile = "3.27"
 rust-embed = { version = "8", features = ["debug-embed"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# `SessionInfo.created_at` fixtures in the MCP formatter tests.
+chrono = { version = "0.4", features = ["serde"] }
 # Real HTTP + WebSocket clients for the tmux-gated integration tests.
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio-tungstenite = "0.29"

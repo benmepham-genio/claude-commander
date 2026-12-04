@@ -36,6 +36,14 @@ use crate::state::AppState;
 /// this one's service and the `AuthConfig` it is handed — so there is nothing for
 /// an `auth` parameter here to do.
 pub fn test_state(dir: &TempDir) -> AppState {
+    test_state_with(dir, CoreState::default())
+}
+
+/// [`test_state`] over pre-seeded core state (projects and sessions built by
+/// the test). The state is written to `state.json` before the store wraps it:
+/// the store's `mutate` re-reads from disk, so an unwritten seed would be lost
+/// on the first mutation.
+pub fn test_state_with(dir: &TempDir, core: CoreState) -> AppState {
     // Telemetry is opt-out by default with a baked ingest token, so a plain
     // `CommanderService::new` would post events to the production OpenObserve
     // instance from the test suite (incl. CI). Disable it for tests.
@@ -62,10 +70,9 @@ pub fn test_state(dir: &TempDir) -> AppState {
         config,
         dir.path().join("config.toml"),
     ));
-    let store = Arc::new(StateStore::with_path(
-        CoreState::default(),
-        dir.path().join("state.json"),
-    ));
+    let state_path = dir.path().join("state.json");
+    std::fs::write(&state_path, serde_json::to_string(&core).unwrap()).expect("seed state.json");
+    let store = Arc::new(StateStore::with_path(core, state_path));
     let frontend = FrontendInfo::new("claude-commander-server-test", "0.0.0");
     let service = CommanderService::new(config_store, store, frontend);
     AppState::new(service, AuthConfig::Disabled)

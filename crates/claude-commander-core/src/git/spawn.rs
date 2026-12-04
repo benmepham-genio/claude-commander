@@ -63,6 +63,18 @@ pub fn gh_command() -> tokio::process::Command {
     detached("gh")
 }
 
+/// [`git_command`] in the C locale, for an invocation whose output is parsed as
+/// text: git translates messages such as `--stat`'s "N files changed" summary,
+/// which a German locale renders as "N Dateien geändert". `LANGUAGE` is
+/// removed too, since gettext reads it ahead of `LC_ALL` (gettext manual,
+/// "The LANGUAGE variable") unless the locale is C. Per invocation, so git's
+/// other output (errors shown to the operator) keeps their language.
+pub fn git_command_c_locale() -> tokio::process::Command {
+    let mut cmd = git_command();
+    cmd.env("LC_ALL", "C").env_remove("LANGUAGE");
+    cmd
+}
+
 /// [`git_command`] for the few synchronous call sites.
 pub fn git_command_std() -> std::process::Command {
     detached_std("git")
@@ -215,6 +227,25 @@ mod tests {
 
     use tempfile::TempDir;
     use tokio::io::AsyncWriteExt;
+
+    /// Output we parse as text (`--stat`'s "N files changed" summary) is
+    /// translated under a non-English locale, so the commands that produce it
+    /// run in the C locale — and with `LANGUAGE` removed, which gettext would
+    /// otherwise consult ahead of `LC_ALL` for any locale but C.
+    #[test]
+    fn parsed_git_output_is_in_the_c_locale() {
+        let cmd = git_command_c_locale();
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))),
+            "{envs:?}"
+        );
+        assert!(envs.contains(&(OsStr::new("LANGUAGE"), None)), "{envs:?}");
+        assert!(
+            envs.contains(&(OsStr::new("GIT_TERMINAL_PROMPT"), Some(OsStr::new("0")))),
+            "still the no-prompt recipe: {envs:?}"
+        );
+    }
 
     /// Prints `TTY` if the running shell has a controlling terminal, else
     /// `NOTTY`. `open("/dev/tty")` fails with `ENXIO` exactly when the caller

@@ -9,6 +9,7 @@ use axum::{
     middleware::from_fn_with_state,
     routing::{any, delete, get, post, put},
 };
+use claude_commander_core::config::invalid_cors_origin;
 use tower_http::{
     catch_panic::CatchPanicLayer,
     cors::{AllowOrigin, CorsLayer},
@@ -37,10 +38,22 @@ async fn api_not_found() -> axum::response::Response {
 /// `Access-Control-Allow-Origin` header is ever emitted, so browsers block
 /// cross-origin reads. A non-empty allowlist permits exactly those origins
 /// (each parsed to a `HeaderValue`; unparseable entries are dropped with a
-/// warning), plus the methods/headers our API actually uses.
+/// warning), plus the methods/headers our API actually uses. An entry that
+/// parses but cannot equal any browser's `Origin` (core's
+/// `invalid_cors_origin`, the rule the settings modal refuses by) is kept but
+/// warned about, as `[mcp] allowed_hosts` entries are.
 fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    for bad in allowed_origins.iter().filter(|o| invalid_cors_origin(o)) {
+        warn!(
+            "CORS origin {bad:?} is not scheme://host[:port] as a browser sends it \
+             and will never match a request"
+        );
+    }
     let origins: Vec<HeaderValue> = allowed_origins
         .iter()
+        // Trimmed, as `invalid_cors_origin` validated it: a padded entry
+        // would otherwise be a header value no `Origin` can equal.
+        .map(|o| o.trim())
         .filter_map(|o| match HeaderValue::from_str(o) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -317,6 +330,27 @@ mod tests {
     async fn allowed_origin_gets_cors_header() {
         let dir = TempDir::new().unwrap();
         let state = test_state(&dir).with_cors(vec![ALLOWED.to_string()]);
+        let app = super::build_router(state);
+
+        let req = Request::get("/api/config")
+            .header(header::ORIGIN, ALLOWED)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let allow = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(allow, Some(ALLOWED));
+    }
+
+    /// A padded entry — which `invalid_cors_origin` trims before validating,
+    /// so the settings modal accepts it — matches the bare origin a browser
+    /// sends, rather than becoming a header value with spaces in it.
+    #[tokio::test]
+    async fn a_padded_entry_matches_the_bare_origin() {
+        let dir = TempDir::new().unwrap();
+        let state = test_state(&dir).with_cors(vec![format!("  {ALLOWED} ")]);
         let app = super::build_router(state);
 
         let req = Request::get("/api/config")

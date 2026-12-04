@@ -391,7 +391,18 @@ state_sync_interval_ms = 2000
 # bind = "127.0.0.1"             # "0.0.0.0" to accept clients from the LAN
 # port = 7878
 # token = "..."                  # generated and written here on first serve
-# cors_allowed_origins = []      # origins a browser may call /api from
+# cors_allowed_origins = []      # origins a browser may call /api from, exactly as it sends
+#                                # them: "https://app.example.com" — lower case, no path or
+#                                # trailing slash (any other shape never matches)
+
+# MCP listener: Commander's sessions as tools for an MCP client (Claude, Claude
+# Code). Runs only while the server above runs. See docs/mcp.md.
+# [mcp]
+# enabled = true                 # off by default
+# bind = "127.0.0.1"
+# port = 7880                    # its own port, never [server] port; serves only /mcp
+# token = "..."                  # its own token, generated and written here on first run
+# allowed_hosts = ["localhost", "127.0.0.1", "::1"]  # add a tunnel's hostname here
 ```
 
 ### Serving this machine (`[server]`)
@@ -416,9 +427,13 @@ generates one and writes it back to this file so a paired client keeps working
 across restarts. Use the palette's **Copy server token** to hand it to a client —
 the settings modal deliberately shows only whether a token is set, never its
 value, and the copy reports the URL in the status bar rather than putting the
-secret in your scrollback. (The standalone binary differs: it logs a one-time
-token instead of persisting one, since a managed deployment's config file may be
-read-only.)
+secret in your scrollback. To rotate the token, either type a new one into the
+modal's token row (submitting it empty leaves the token alone, so the modal
+cannot clear it), or delete the `token` key from `config.toml` and the next serve
+generates a new one. Either way a server that is already running keeps enforcing
+the old token until it is restarted.
+(The standalone binary differs: it logs a one-time token instead of persisting
+one, since a managed deployment's config file may be read-only.)
 
 A remote server's `token` is **operator-equivalent**: anyone holding it can create
 sessions (which run arbitrary programs on that machine) and address projects by
@@ -434,6 +449,14 @@ and rows under the server header could be misrouted to the local backend. A
 loopback server is fine only when it runs against a **separate** data directory.
 claude-commander logs a warning when a configured server's URL is a loopback
 address as a reminder.
+
+### MCP (`[mcp]`)
+
+`[mcp]` adds a second listener beside the server that speaks the Model Context
+Protocol, so Claude (including voice) or Claude Code can ask what your sessions
+are doing. It runs only while the server runs, on its own port, with its own
+bearer token — never the `[server]` token — and is off by default. Setup,
+tools and the Cloudflare tunnel recipe are in [docs/mcp.md](mcp.md).
 
 ## Idle-session hibernation
 

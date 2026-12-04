@@ -2629,3 +2629,36 @@ async fn recreating_the_only_session_survives_server_shutdown() {
     }
     tmux.kill_session("only").await.unwrap();
 }
+
+/// The same shutdown race, seen by the existence probe every revive path runs
+/// first (`ensure_attachable`, and the server's WS attach through it): a
+/// `has-session` that reaches the dying server fails with "server exited
+/// unexpectedly", which `session_exists` must not report as an error — the
+/// session is gone, and asking again once the server has finished exiting says
+/// so. `ws_agent_attach_revives_dead_tmux_session` makes exactly this probe
+/// straight after its kill (and then `ensure_attachable` makes it again), and
+/// under load that probe was caught failing this way. Looped for the same
+/// reason as above; a `sleep` pane loses the race about a third of the time.
+#[tokio::test]
+async fn probing_the_only_session_survives_server_shutdown() {
+    if !tmux_available().await {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+
+    let socket_temp = TempDir::new().unwrap();
+    let tmux = TmuxExecutor::new().with_tmux_tmpdir(Some(isolated_tmux_tmpdir(&socket_temp)));
+    let cwd = TempDir::new().unwrap();
+
+    for attempt in 0..20 {
+        tmux.create_session("only", cwd.path(), Some("sleep 60"))
+            .await
+            .unwrap_or_else(|e| panic!("create #{attempt} failed: {e}"));
+        tmux.kill_session("only").await.unwrap();
+        let exists = tmux
+            .session_exists("only")
+            .await
+            .unwrap_or_else(|e| panic!("probe #{attempt} after kill failed: {e}"));
+        assert!(!exists, "probe #{attempt}: a killed session must be absent");
+    }
+}

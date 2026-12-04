@@ -15,11 +15,10 @@ use claude_commander_core::api::{
     CreateSessionOpts, PreviewData, PreviewTarget, SessionInfo, SetSessionBase,
     SetSessionBaseOutcome,
 };
-use claude_commander_core::session::SessionLookup;
 use claude_commander_protocol::api::{CreatedId, MarkUnread, PatchSession};
 use serde::Deserialize;
 
-use crate::error::{ApiError, error_response};
+use crate::error::ApiError;
 use crate::extract::SafeJson;
 use crate::state::AppState;
 
@@ -48,28 +47,23 @@ pub struct FindQuery {
 
 /// `GET /sessions/find?q=&exact=` → `find_session` / `find_session_exact`.
 ///
-/// Loose (default) match: 404 when nothing matches. Exact match: 404 when
-/// nothing matches, 409 when the query is ambiguous (several sessions share a
-/// title), else the matched session.
+/// Either match: 404 when nothing matches, 409 when the query is ambiguous
+/// (a loose query's id prefix several ids share, or a title several sessions
+/// share), with the candidates named in the message; else the matched session.
+/// `detail` and `pane` answer an ambiguous query with the same 409, via
+/// [`ApiError`]'s mapping; `/ws/attach` sends the message as an error frame.
 pub async fn find(
     State(state): State<AppState>,
     Query(q): Query<FindQuery>,
 ) -> Result<Response, ApiError> {
-    if q.exact {
-        match state.service.find_session_exact(&q.q).await? {
-            SessionLookup::Found(info) => Ok(Json(info).into_response()),
-            SessionLookup::NotFound => Ok(StatusCode::NOT_FOUND.into_response()),
-            SessionLookup::Ambiguous(n) => Ok(error_response(
-                StatusCode::CONFLICT,
-                "session",
-                format!("{n} sessions match {:?}", q.q),
-            )),
-        }
+    let found = if q.exact {
+        state.service.find_session_exact(&q.q).await?
     } else {
-        match state.service.find_session(&q.q).await? {
-            Some(info) => Ok(Json(info).into_response()),
-            None => Ok(StatusCode::NOT_FOUND.into_response()),
-        }
+        state.service.find_session(&q.q).await?
+    };
+    match found {
+        Some(info) => Ok(Json(info).into_response()),
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
 
@@ -309,46 +303,116 @@ mod tests {
     /// A hermetic [`AppState`] seeded with one project + one (read) session,
     /// plus that session's id — for exercising the batch mark-unread route.
     fn seeded_state(dir: &TempDir) -> (AppState, claude_commander_core::session::SessionId) {
-        use claude_commander_core::api::CommanderService;
-        use claude_commander_core::config::storage::AppState as CoreState;
-        use claude_commander_core::config::{Config, ConfigStore, StateStore};
-        use claude_commander_core::session::{Project, WorktreeSession};
-        use claude_commander_core::telemetry::FrontendInfo;
-        use std::sync::Arc;
+        let (state, ids) = state_with_sessions(dir, &[("s", None)]);
+        (state, ids[0])
+    }
 
-        let mut config = Config::default();
-        config.telemetry.enabled = false;
-        // `projects_dir` defaults to the user's REAL `~/Projects`, which the
-        // repo-clone paths write into. Pin it under `dir`, matching the shared
-        // `handlers/test_support.rs` fixture.
-        config.projects_dir = Some(dir.path().join("projects"));
+    /// A hermetic [`AppState`] seeded with one project holding a running, read
+    /// session per `(title, id)` spec, plus their ids in spec order. An id of
+    /// `None` is random; a fixed one lets a test make ids share a prefix.
+    fn state_with_sessions(
+        dir: &TempDir,
+        specs: &[(&str, Option<&str>)],
+    ) -> (AppState, Vec<claude_commander_core::session::SessionId>) {
+        use claude_commander_core::config::storage::AppState as CoreState;
+        use claude_commander_core::session::{Project, SessionId, WorktreeSession};
+
         let mut core = CoreState::default();
         let mut project = Project::new("p", std::path::PathBuf::from("/tmp/p"), "main");
         let pid = project.id;
-        let mut sess = WorktreeSession::new(pid, "s", "s-br", std::path::PathBuf::new(), "claude");
-        sess.status = claude_commander_core::SessionStatus::Running;
-        sess.unread = false;
-        let sid = sess.id;
-        project.add_worktree(sid);
+        let mut ids = Vec::new();
+        for (title, id) in specs {
+            let mut sess = WorktreeSession::new(
+                pid,
+                *title,
+                format!("{title}-br"),
+                std::path::PathBuf::new(),
+                "claude",
+            );
+            if let Some(id) = id {
+                sess.id = SessionId::from_uuid(id.parse().unwrap());
+            }
+            sess.status = claude_commander_core::SessionStatus::Running;
+            sess.unread = false;
+            let sid = sess.id;
+            project.add_worktree(sid);
+            core.sessions.insert(sid, sess);
+            ids.push(sid);
+        }
         core.projects.insert(pid, project);
-        core.sessions.insert(sid, sess);
-
-        let config_store = Arc::new(ConfigStore::with_path(
-            config,
-            dir.path().join("config.toml"),
-        ));
-        // The store's `mutate` re-reads state from disk (crash-safe write cycle),
-        // so persist the seeded state before wrapping it — otherwise the first
-        // mutation would read an empty file and drop the session.
-        let state_path = dir.path().join("state.json");
-        std::fs::write(&state_path, serde_json::to_string(&core).unwrap()).unwrap();
-        let store = Arc::new(StateStore::with_path(core, state_path));
-        let service =
-            CommanderService::new(config_store, store, FrontendInfo::new("test", "0.0.0"));
         (
-            AppState::new(service, crate::auth::AuthConfig::Disabled),
-            sid,
+            crate::handlers::test_support::test_state_with(dir, core),
+            ids,
         )
+    }
+
+    const ABCD_1: &str = "abcd1111-0000-4000-8000-000000000001";
+    const ABCD_2: &str = "abcd2222-0000-4000-8000-000000000002";
+
+    /// Two sessions whose ids share the prefix `abcd`.
+    fn prefix_sharing_state(dir: &TempDir) -> AppState {
+        state_with_sessions(dir, &[("fix auth", Some(ABCD_1)), ("login", Some(ABCD_2))]).0
+    }
+
+    /// Assert a 409 whose message names both prefix-sharing candidates.
+    fn assert_ambiguous(status: axum::http::StatusCode, body: &[u8]) {
+        assert_eq!(status, 409, "an ambiguous query must be a 409");
+        let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(value["error"]["kind"], "session");
+        let msg = value["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!("{ABCD_1} (fix auth)"))
+                && msg.contains(&format!("{ABCD_2} (login)")),
+            "the message must name the candidates: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_loose_ambiguous_prefix_is_409_naming_candidates() {
+        let dir = TempDir::new().unwrap();
+        let (status, body) =
+            do_get(router(prefix_sharing_state(&dir)), "/sessions/find?q=abcd").await;
+        assert_ambiguous(status, &body);
+    }
+
+    #[tokio::test]
+    async fn find_loose_longer_prefix_still_resolves() {
+        let dir = TempDir::new().unwrap();
+        let (status, body) =
+            do_get(router(prefix_sharing_state(&dir)), "/sessions/find?q=abcd1").await;
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["title"], "fix auth");
+    }
+
+    #[tokio::test]
+    async fn find_exact_duplicate_title_is_409_naming_candidates() {
+        let dir = TempDir::new().unwrap();
+        let (state, _) = state_with_sessions(&dir, &[("dup", Some(ABCD_1)), ("dup", Some(ABCD_2))]);
+        let (status, body) = do_get(router(state), "/sessions/find?q=dup&exact=true").await;
+        assert_eq!(status, 409);
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let msg = value["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!("{ABCD_1} (dup)")) && msg.contains(&format!("{ABCD_2} (dup)")),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_ambiguous_prefix_is_409() {
+        let dir = TempDir::new().unwrap();
+        let (status, body) =
+            do_get(router(prefix_sharing_state(&dir)), "/sessions/abcd/detail").await;
+        assert_ambiguous(status, &body);
+    }
+
+    #[tokio::test]
+    async fn pane_ambiguous_prefix_is_409() {
+        let dir = TempDir::new().unwrap();
+        let (status, body) =
+            do_get(router(prefix_sharing_state(&dir)), "/sessions/abcd/pane").await;
+        assert_ambiguous(status, &body);
     }
 
     #[tokio::test]
