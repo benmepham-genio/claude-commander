@@ -18,7 +18,9 @@
 //! Started and stopped by [`crate::embed::start`] alongside the API, never on
 //! its own: with no server running, nothing listens.
 
+pub mod backends;
 pub mod format;
+pub mod input;
 pub mod resolve;
 pub mod tools;
 
@@ -32,13 +34,15 @@ use axum::{
     response::Response,
 };
 use claude_commander_core::api::CommanderService;
+use claude_commander_core::backend::LocalBackend;
 use claude_commander_core::config::McpConfig;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
 
 use crate::auth::{AuthConfig, require_bearer};
-use crate::embed::MCP_PATH;
+use crate::embed::{MCP_PATH, McpRemotes};
+use backends::McpBackends;
 use tools::CommanderMcp;
 
 /// Build the MCP listener's router: `/mcp` behind bearer auth, nothing else.
@@ -51,8 +55,19 @@ use tools::CommanderMcp;
 /// method and path — GET/DELETE on `/mcp` included — is authenticated before
 /// rmcp parses anything. The Host-rejection logger sits inside it, so only an
 /// authenticated client's misconfiguration is logged, not a LAN scanner's.
-pub fn router(service: CommanderService, cfg: &McpConfig, auth: AuthConfig) -> Router {
-    let handler = CommanderMcp::new(service);
+pub fn router(
+    service: CommanderService,
+    cfg: &McpConfig,
+    auth: AuthConfig,
+    remotes: &McpRemotes,
+) -> Router {
+    if cfg.access.allows_write() {
+        tracing::info!(
+            "MCP write tools enabled ([mcp] access = \"write\"): clients can message, create, restart and stop sessions"
+        );
+    }
+    let backends = backends_for(service.clone(), cfg, remotes);
+    let handler = CommanderMcp::serving(service.frontend().clone(), cfg.access, backends);
     let allowed_hosts = cfg.effective_allowed_hosts();
     let transport = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -72,6 +87,24 @@ pub fn router(service: CommanderService, cfg: &McpConfig, auth: AuthConfig) -> R
             log_host_rejection(req, next, allowed_hosts)
         }))
         .layer(from_fn_with_state(Arc::new(auth), require_bearer))
+}
+
+/// The servers the tools answer about: this machine, plus `remotes` only when
+/// `[mcp] include_remote_servers` is on. Off, the remote factory is never
+/// called, so no connection to a remote is ever opened for MCP.
+///
+/// Built once, when the listener starts: a `[[remote_servers]]` edit reaches
+/// MCP on the next start, as every other `[mcp]` setting does.
+pub fn backends_for(
+    service: CommanderService,
+    cfg: &McpConfig,
+    remotes: &McpRemotes,
+) -> McpBackends {
+    let local = Arc::new(LocalBackend::new(service));
+    if !cfg.include_remote_servers {
+        return McpBackends::local(local);
+    }
+    McpBackends::with_remotes(local, &remotes.servers, &remotes.factory)
 }
 
 /// Warn, in Commander's own words, when rmcp refuses a request for its `Host`.
@@ -119,6 +152,69 @@ pub fn host_rejection_message(host: Option<&str>, allowed_hosts: &[String]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use claude_commander_core::backend::{CommanderBackend, empty_snapshot, mock::MockBackend};
+    use claude_commander_core::config::RemoteServerConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    /// Remotes configured as `buildbox`, built by a factory that counts its
+    /// calls and serves one remote session.
+    fn counted_remotes() -> (McpRemotes, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let remotes = McpRemotes {
+            servers: vec![RemoteServerConfig {
+                name: "buildbox".into(),
+                url: "http://buildbox:7878".into(),
+                token: Some("t".into()),
+            }],
+            factory: Arc::new(move |cfg| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut snapshot = empty_snapshot();
+                snapshot.sessions.push(crate::mcp::format::tests::info(
+                    "Login fix",
+                    "webapp",
+                    claude_commander_protocol::session::SessionStatus::Running,
+                ));
+                Ok(Arc::new(MockBackend::new(&cfg.name, snapshot)) as Arc<dyn CommanderBackend>)
+            }),
+        };
+        (remotes, calls)
+    }
+
+    /// Off (the default), configured remotes are ignored entirely: the
+    /// factory is never called and only this machine's sessions are listed.
+    #[tokio::test]
+    async fn remotes_are_ignored_unless_included() {
+        let dir = TempDir::new().unwrap();
+        let (remotes, calls) = counted_remotes();
+        let service = crate::handlers::test_support::test_state(&dir).service;
+        let cfg = McpConfig::default();
+        assert!(!cfg.include_remote_servers);
+        let fleet = backends_for(service, &cfg, &remotes).fleet().await.unwrap();
+        assert!(fleet.sessions.is_empty());
+        assert!(fleet.unreachable.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// On, every `[[remote_servers]]` entry is built through the injected
+    /// factory and its sessions are listed under its name.
+    #[tokio::test]
+    async fn included_remotes_are_built_by_the_factory_and_labelled() {
+        let dir = TempDir::new().unwrap();
+        let (remotes, calls) = counted_remotes();
+        let service = crate::handlers::test_support::test_state(&dir).service;
+        let cfg = McpConfig {
+            include_remote_servers: true,
+            ..McpConfig::default()
+        };
+        let fleet = backends_for(service, &cfg, &remotes).fleet().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fleet.sessions.len(), 1);
+        let id = fleet.sessions[0].session_id;
+        assert_eq!(fleet.labels.session(&id), Some("buildbox"));
+        assert_eq!(fleet.target(&id).unwrap().server_name(), Some("buildbox"));
+    }
 
     #[test]
     fn host_rejection_names_the_host_and_the_config_key() {

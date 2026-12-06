@@ -15,7 +15,7 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use claude_commander_server::auth::AuthConfig;
 use claude_commander_server::config::{check_no_auth_bind, resolve_config};
-use claude_commander_server::embed::{self, McpTokenOutcome, TokenDecision};
+use claude_commander_server::embed::{self, McpRemotes, McpTokenOutcome, TokenDecision};
 
 /// Identify this binary to the telemetry layer (required by `CommanderService`).
 fn frontend() -> FrontendInfo {
@@ -149,6 +149,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let commander_enabled = config.commander_enabled;
     let mcp = config.mcp.clone();
+    // The remote servers MCP also answers about, with
+    // `[mcp] include_remote_servers`: on-demand clients, since the tools read
+    // a remote only when a call needs it, so no poller runs in between.
+    let remotes = McpRemotes {
+        servers: config.remote_servers.clone(),
+        factory: claude_commander_remote::RemoteBackend::on_demand_factory(),
+    };
     let service = CommanderService::for_cli(config, frontend())?;
     // Drive the same background loops the local TUI runs (agent-state polling,
     // PR-status checks, project auto-pull, state-sync) so remote clients see live
@@ -171,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pre-flight, what is left to fail is the MCP bind (a taken port), and
     // that is fatal here for the same reason; returning drops, so aborts, the
     // API.
-    let server = embed::start(service, &cfg, auth, &mcp, &overrides).await?;
+    let server = embed::start(service, &cfg, auth, &mcp, &overrides, remotes).await?;
     if let Some(e) = server.mcp_error() {
         return Err(format!("MCP not started: {e}").into());
     }

@@ -39,30 +39,100 @@ pub const MAX_CANDIDATES: usize = 5;
 /// the fuzzy tier will guess from it.
 const MIN_FUZZY_CHARS: usize = 3;
 
-/// The outcome of resolving a session name.
+/// Something a spoken name can resolve to: a session or a project.
+pub trait Named {
+    /// The display name, matched exactly (case-insensitively) and loosely.
+    fn title(&self) -> &str;
+    /// A second name matched only by the loose tiers (a session's branch).
+    fn alias(&self) -> Option<&str>;
+    /// The full id, as its hyphenated UUID.
+    fn full_id(&self) -> String;
+}
+
+impl Named for SessionInfo {
+    fn title(&self) -> &str {
+        &self.title
+    }
+    fn alias(&self) -> Option<&str> {
+        Some(&self.branch)
+    }
+    fn full_id(&self) -> String {
+        self.session_id.as_uuid().to_string()
+    }
+}
+
+/// A project has one name; its repository path is not something said aloud.
+impl Named for ProjectInfo {
+    fn title(&self) -> &str {
+        &self.name
+    }
+    fn alias(&self) -> Option<&str> {
+        None
+    }
+    fn full_id(&self) -> String {
+        self.id.as_uuid().to_string()
+    }
+}
+
+/// Which tier found a [`Resolution::Found`] match (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    /// 1: the exact title (case-insensitively) or the full id.
+    Exact,
+    /// 2: a prefix of the id, of a query that looks like one.
+    IdPrefix,
+    /// 3: the title or branch, ignoring case and punctuation.
+    Normalised,
+    /// 4: every word of the query starts a word of the title or branch.
+    AllWords,
+}
+
+/// The shortest id prefix [`Tier::is_confident`] accepts: the 8-character
+/// display id. The id-prefix tier itself takes 4 characters with a digit,
+/// which is fine for finding a session to describe and too little to act on.
+pub const MIN_ACTION_ID_PREFIX: usize = 8;
+
+impl Tier {
+    /// Whether a match this tier found for `query` is confident enough to act
+    /// on: the exact title or id, the title or branch give or take case and
+    /// punctuation, or an id prefix of at least [`MIN_ACTION_ID_PREFIX`]
+    /// characters. A match on the start of the title's words is not — "l" or
+    /// "login" starts plenty of names that were not meant.
+    pub fn is_confident(self, query: &str) -> bool {
+        match self {
+            Self::Exact | Self::Normalised => true,
+            Self::IdPrefix => query.chars().filter(|c| *c != '-').count() >= MIN_ACTION_ID_PREFIX,
+            Self::AllWords => false,
+        }
+    }
+}
+
+/// The outcome of resolving a session (or project) name.
 #[derive(Debug)]
-pub enum Resolution<'a> {
-    Found(&'a SessionInfo),
-    /// Only the fuzzy tier matched, and this session scored best: a likely
-    /// answer, but a guess, so a caller should say which session it took the
+pub enum Resolution<'a, T = SessionInfo> {
+    /// The one match, and the tier that found it.
+    Found(&'a T, Tier),
+    /// Only the fuzzy tier matched, and this one scored best: a likely
+    /// answer, but a guess, so a caller should say which one it took the
     /// name to mean.
-    Guessed(&'a SessionInfo),
-    /// Several sessions match equally well — in the fuzzy tier, several tie
-    /// for the best score.
+    Guessed(&'a T),
+    /// Several match equally well — in the fuzzy tier, several tie for the
+    /// best score.
     Ambiguous {
-        /// The first [`MAX_CANDIDATES`] of them, in session-list order.
-        candidates: Vec<&'a SessionInfo>,
+        /// The first [`MAX_CANDIDATES`] of them, in list order.
+        candidates: Vec<&'a T>,
         /// How many matched in all, so a caller can say "or N more".
         total: usize,
     },
     NotFound,
 }
 
-impl<'a> Resolution<'a> {
-    fn from_matches(mut matches: Vec<&'a SessionInfo>) -> Option<Self> {
+impl<'a, T> Resolution<'a, T> {
+    /// `matches` from one tier: none, one (as `one` makes it), or several.
+    fn from_matches(mut matches: Vec<&'a T>, one: impl FnOnce(&'a T) -> Self) -> Option<Self> {
         match matches.len() {
             0 => None,
-            1 => Some(Self::Found(matches[0])),
+            1 => Some(one(matches[0])),
             total => {
                 matches.truncate(MAX_CANDIDATES);
                 Some(Self::Ambiguous {
@@ -95,44 +165,61 @@ fn looks_like_id(query: &str) -> bool {
 
 /// Resolve `query` against `sessions`, all tiers.
 pub fn resolve_session<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a> {
+    resolve(sessions, query)
+}
+
+/// Resolve `query` against `projects` by name, all tiers — the same rules as
+/// [`resolve_session`], over the project name alone.
+pub fn resolve_project<'a>(
+    projects: &'a [ProjectInfo],
+    query: &str,
+) -> Resolution<'a, ProjectInfo> {
+    resolve(projects, query)
+}
+
+/// Every tier, over anything [`Named`].
+fn resolve<'a, T: Named>(items: &'a [T], query: &str) -> Resolution<'a, T> {
     let query = query.trim();
     if query.is_empty() {
         return Resolution::NotFound;
     }
-    resolve_exact(sessions, query).unwrap_or_else(|| resolve_loose(sessions, query))
+    resolve_exact(items, query).unwrap_or_else(|| resolve_loose(items, query))
 }
 
 /// Tiers 1–2: exact title or full id, then id prefix.
-fn resolve_exact<'a>(sessions: &'a [SessionInfo], query: &str) -> Option<Resolution<'a>> {
+fn resolve_exact<'a, T: Named>(items: &'a [T], query: &str) -> Option<Resolution<'a, T>> {
     let lower = query.to_lowercase();
-    let id_of = |s: &SessionInfo| s.session_id.as_uuid().to_string();
-    let exact = sessions
+    let exact = items
         .iter()
-        .filter(|s| s.title.to_lowercase() == lower || id_of(s) == lower)
+        .filter(|s| s.title().to_lowercase() == lower || s.full_id() == lower)
         .collect();
-    if let Some(r) = Resolution::from_matches(exact) {
+    if let Some(r) = Resolution::from_matches(exact, |s| Resolution::Found(s, Tier::Exact)) {
         return Some(r);
     }
     if !looks_like_id(query) {
         return None;
     }
-    let by_prefix = sessions
+    let by_prefix = items
         .iter()
-        .filter(|s| id_of(s).starts_with(&lower))
+        .filter(|s| s.full_id().starts_with(&lower))
         .collect();
-    Resolution::from_matches(by_prefix)
+    Resolution::from_matches(by_prefix, |s| Resolution::Found(s, Tier::IdPrefix))
 }
 
 /// Tiers 3–5.
-fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a> {
+fn resolve_loose<'a, T: Named>(items: &'a [T], query: &str) -> Resolution<'a, T> {
     let q = normalise(query);
     if q.is_empty() {
         return Resolution::NotFound;
     }
-    // Each session's title and branch, normalised once for all three tiers.
-    let fields: Vec<(&SessionInfo, [String; 2])> = sessions
+    // Each one's title and alias (a session's branch), normalised once for all
+    // three tiers.
+    let fields: Vec<(&T, Vec<String>)> = items
         .iter()
-        .map(|s| (s, [normalise(&s.title), normalise(&s.branch)]))
+        .map(|s| {
+            let names = std::iter::once(s.title()).chain(s.alias());
+            (s, names.map(normalise).collect())
+        })
         .collect();
 
     let equal = fields
@@ -140,7 +227,7 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
         .filter(|(_, f)| f.contains(&q))
         .map(|(s, _)| *s)
         .collect();
-    if let Some(r) = Resolution::from_matches(equal) {
+    if let Some(r) = Resolution::from_matches(equal, |s| Resolution::Found(s, Tier::Normalised)) {
         return r;
     }
 
@@ -158,7 +245,7 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
         })
         .map(|(s, _)| *s)
         .collect();
-    if let Some(r) = Resolution::from_matches(all_words) {
+    if let Some(r) = Resolution::from_matches(all_words, |s| Resolution::Found(s, Tier::AllWords)) {
         return r;
     }
 
@@ -175,7 +262,7 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
     // palette uses and which also scores the program. A program names the
     // agent, not the session, and nearly every session runs the same one, so
     // scoring it made "claud" or "cld" match every session at once.
-    let scored: Vec<(i64, &SessionInfo)> = fields
+    let scored: Vec<(i64, &T)> = fields
         .iter()
         .filter_map(|(s, f)| {
             let best = f.iter().filter_map(|field| fuzzy_score(field, &q)).max()?;
@@ -192,10 +279,7 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
         .filter(|(score, _)| *score == best)
         .map(|(_, s)| s)
         .collect();
-    match Resolution::from_matches(tied) {
-        Some(Resolution::Found(s)) => Resolution::Guessed(s),
-        other => other.unwrap_or(Resolution::NotFound),
-    }
+    Resolution::from_matches(tied, Resolution::Guessed).unwrap_or(Resolution::NotFound)
 }
 
 /// The projects whose name contains `query`, case-insensitively, in the order
@@ -256,7 +340,7 @@ mod tests {
 
     fn titles(r: &Resolution) -> Vec<String> {
         match r {
-            Resolution::Found(s) | Resolution::Guessed(s) => vec![s.title.clone()],
+            Resolution::Found(s, _) | Resolution::Guessed(s) => vec![s.title.clone()],
             Resolution::Ambiguous { candidates, .. } => {
                 candidates.iter().map(|s| s.title.clone()).collect()
             }
@@ -276,11 +360,43 @@ mod tests {
         vec![a, b, c, d]
     }
 
+    /// A found match says which tier found it, so a caller can hold an
+    /// action to a stricter standard than a question.
+    #[test]
+    fn a_found_match_names_its_tier() {
+        let mut sessions = fixture();
+        sessions.push(with_id("Pinned", "3fa91111-0000-4000-8000-000000000000"));
+        let tier = |q: &str| match resolve_session(&sessions, q) {
+            Resolution::Found(_, tier) => tier,
+            other => panic!("{q}: {other:?}"),
+        };
+        assert_eq!(tier("mcp SERVER"), Tier::Exact);
+        assert_eq!(tier("3fa91111-0000-4000-8000-000000000000"), Tier::Exact);
+        assert_eq!(tier("3fa91111"), Tier::IdPrefix);
+        assert_eq!(tier("mcp-server"), Tier::Normalised);
+        assert_eq!(tier("login-styling"), Tier::Normalised);
+        assert_eq!(tier("web terminal"), Tier::AllWords);
+        assert_eq!(tier("pin"), Tier::AllWords);
+    }
+
+    /// Only a match that says which one it means is enough to act on: not
+    /// one on the start of the title's words, nor an id prefix shorter than
+    /// the display id (dashes not counted).
+    #[test]
+    fn confidence_depends_on_the_tier_and_the_id_prefix_length() {
+        assert!(Tier::Exact.is_confident("Login fix"));
+        assert!(Tier::Normalised.is_confident("login-fix"));
+        assert!(!Tier::AllWords.is_confident("login"));
+        assert!(!Tier::IdPrefix.is_confident("3fa9111"));
+        assert!(Tier::IdPrefix.is_confident("3fa91111"));
+        assert!(!Tier::IdPrefix.is_confident("3fa9-111"));
+    }
+
     #[test]
     fn punctuation_and_case_are_ignored_for_equality() {
         let sessions = fixture();
         let r = resolve_session(&sessions, "mcp-server");
-        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert!(matches!(r, Resolution::Found(..)), "{r:?}");
         assert_eq!(titles(&r), ["MCP server"]);
         // A branch name read aloud.
         assert_eq!(
@@ -293,7 +409,7 @@ mod tests {
     fn every_word_must_appear() {
         let sessions = fixture();
         let r = resolve_session(&sessions, "web terminal");
-        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert!(matches!(r, Resolution::Found(..)), "{r:?}");
         assert_eq!(titles(&r), ["Fix web terminal resize"]);
     }
 
@@ -378,12 +494,12 @@ mod tests {
     fn words_match_at_word_starts() {
         let sessions = [info("Contest page"), info("Test runner")];
         let r = resolve_session(&sessions, "test");
-        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert!(matches!(r, Resolution::Found(..)), "{r:?}");
         assert_eq!(titles(&r), ["Test runner"]);
 
         let sessions = [info("Authentication flow"), info("Unrelated")];
         let r = resolve_session(&sessions, "auth");
-        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert!(matches!(r, Resolution::Found(..)), "{r:?}");
         assert_eq!(titles(&r), ["Authentication flow"]);
         let sessions = [info("Auth refactor"), info("Unrelated")];
         assert_eq!(
@@ -503,6 +619,38 @@ mod tests {
             "session_ids": [],
         }))
         .unwrap()
+    }
+
+    /// A project name runs through the same tiers as a session title: an
+    /// exact name beats a looser match, a shared word is ambiguous, and a
+    /// mis-spoken name is only a guess.
+    #[test]
+    fn projects_resolve_through_the_same_tiers() {
+        let projects = [project("web"), project("webapp"), project("commander")];
+        let name = |r: &Resolution<ProjectInfo>| match r {
+            Resolution::Found(p, _) => format!("found {}", p.name),
+            Resolution::Guessed(p) => format!("guessed {}", p.name),
+            Resolution::Ambiguous { total, .. } => format!("ambiguous {total}"),
+            Resolution::NotFound => "none".into(),
+        };
+        assert_eq!(name(&resolve_project(&projects, "WebApp")), "found webapp");
+        assert_eq!(name(&resolve_project(&projects, "web")), "found web");
+        assert_eq!(name(&resolve_project(&projects, "comm")), "found commander");
+        assert_eq!(
+            name(&resolve_project(&projects, "comandr")),
+            "guessed commander"
+        );
+        let more = [project("web one"), project("web two")];
+        assert_eq!(name(&resolve_project(&more, "web")), "ambiguous 2");
+        assert_eq!(name(&resolve_project(&projects, "zzzz qqqq")), "none");
+        assert_eq!(
+            name(&resolve_project(
+                &projects,
+                &projects[2].id.as_uuid().to_string()
+            )),
+            "found commander",
+            "a full id resolves"
+        );
     }
 
     #[test]

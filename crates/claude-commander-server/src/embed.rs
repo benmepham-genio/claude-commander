@@ -14,8 +14,9 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use claude_commander_core::api::CommanderService;
+use claude_commander_core::backend::{RemoteBackendFactory, no_remote_backends};
 use claude_commander_core::config::{
-    McpConfig, McpConflict, McpConflictKind, ServerConfig, ServerOverrides,
+    McpConfig, McpConflict, McpConflictKind, RemoteServerConfig, ServerConfig, ServerOverrides,
 };
 use tokio::task::JoinHandle;
 
@@ -275,8 +276,33 @@ pub fn mcp_url(addr: SocketAddr) -> String {
     format!("{}{MCP_PATH}", server_url(addr))
 }
 
+/// The remote servers the MCP listener may also answer about, and how to
+/// reach them.
+///
+/// `factory` is the binary's remote client (`claude_commander_remote`),
+/// injected exactly as the TUI's `App` gets its own, so neither this crate's
+/// library nor core depends on the client stack. The listener consults
+/// `servers` only when `[mcp] include_remote_servers` is on.
+#[derive(Clone)]
+pub struct McpRemotes {
+    /// The `[[remote_servers]]` entries.
+    pub servers: Vec<RemoteServerConfig>,
+    pub factory: RemoteBackendFactory,
+}
+
+impl McpRemotes {
+    /// No remote servers: MCP answers about this machine only.
+    pub fn none() -> Self {
+        Self {
+            servers: Vec::new(),
+            factory: no_remote_backends(),
+        }
+    }
+}
+
 /// Bind the configured address and serve the API on a background task — and,
-/// when `mcp.enabled`, the MCP listener on its own address beside it.
+/// when `mcp.enabled`, the MCP listener on its own address beside it, covering
+/// `remotes` too when `[mcp] include_remote_servers` is on.
 ///
 /// The `service` is shared with the caller, so this deliberately does **not**
 /// start background loops or the hibernation loop — a frontend that already runs
@@ -301,6 +327,7 @@ pub async fn start(
     auth: AuthConfig,
     mcp: &McpConfig,
     overrides: &ServerOverrides,
+    remotes: McpRemotes,
 ) -> Result<EmbeddedServer, StartError> {
     check_no_auth_bind(cfg.bind, matches!(auth, AuthConfig::Disabled))
         .map_err(StartError::UnauthenticatedBind)?;
@@ -323,7 +350,7 @@ pub async fn start(
     }
     let mcp = match mcp_auth {
         Ok(None) => McpState::Off,
-        Ok(Some(auth)) => match serve_mcp(service, mcp, auth).await {
+        Ok(Some(auth)) => match serve_mcp(service, mcp, auth, &remotes).await {
             Ok(listener) => McpState::Serving(listener),
             Err(e) => McpState::Failed(e),
         },
@@ -399,6 +426,7 @@ async fn serve_mcp(
     service: CommanderService,
     cfg: &McpConfig,
     auth: AuthConfig,
+    remotes: &McpRemotes,
 ) -> Result<Listener, StartError> {
     let (listener, addr) = bind(SocketAddr::new(cfg.bind, cfg.port)).await?;
     for bad in cfg.invalid_allowed_hosts() {
@@ -407,7 +435,7 @@ async fn serve_mcp(
              and will never match a request"
         );
     }
-    let app = crate::mcp::router(service, cfg, auth);
+    let app = crate::mcp::router(service, cfg, auth, remotes);
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("MCP listener stopped: {e}");
@@ -422,6 +450,7 @@ async fn serve_mcp(
     _service: CommanderService,
     _cfg: &McpConfig,
     _auth: AuthConfig,
+    _remotes: &McpRemotes,
 ) -> Result<Listener, StartError> {
     unreachable!("mcp_preflight returns None without the `mcp` feature")
 }
@@ -475,6 +504,17 @@ pub fn settle_mcp_token(mcp: &mut McpConfig, config_path: &Path) -> McpTokenOutc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`start`] with no remote servers.
+    async fn start_local(
+        service: CommanderService,
+        cfg: &ServerConfig,
+        auth: AuthConfig,
+        mcp: &McpConfig,
+        overrides: &ServerOverrides,
+    ) -> Result<EmbeddedServer, StartError> {
+        start(service, cfg, auth, mcp, overrides, McpRemotes::none()).await
+    }
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -557,7 +597,7 @@ mod tests {
             ..Default::default()
         };
 
-        let err = start(
+        let err = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Disabled,
@@ -580,7 +620,7 @@ mod tests {
             ..Default::default()
         };
 
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Disabled,
@@ -610,7 +650,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Token("sekret".into()),
@@ -655,7 +695,7 @@ mod tests {
             ..Default::default()
         };
 
-        let first = start(
+        let first = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Disabled,
@@ -671,7 +711,7 @@ mod tests {
         let mut last = None;
         for _ in 0..100 {
             tokio::task::yield_now().await;
-            match start(
+            match start_local(
                 state.service.clone(),
                 &ServerConfig {
                     port,
@@ -698,7 +738,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
 
-        let first = start(
+        let first = start_local(
             state.service.clone(),
             &ServerConfig {
                 port: 0,
@@ -711,7 +751,7 @@ mod tests {
         .await
         .expect("first bind");
 
-        let err = start(
+        let err = start_local(
             state.service.clone(),
             &ServerConfig {
                 port: first.addr().port(),
@@ -768,7 +808,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let mut mcp = mcp_cfg("mcp-token");
         mcp.enabled = false;
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -789,7 +829,7 @@ mod tests {
     async fn mcp_requires_its_own_token_and_not_the_admin_one() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -834,7 +874,7 @@ mod tests {
     async fn the_mcp_port_serves_nothing_but_mcp() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -874,7 +914,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let mut mcp = mcp_cfg("mcp-token");
         mcp.allowed_hosts.push("cc.example.com".into());
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -911,7 +951,7 @@ mod tests {
     async fn mcp_needs_its_token_even_when_the_api_has_no_auth() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Disabled,
@@ -935,7 +975,7 @@ mod tests {
         api: &ServerConfig,
         mcp: &McpConfig,
     ) -> StartError {
-        let mut server = start(
+        let mut server = start_local(
             service,
             api,
             AuthConfig::Token("admin".into()),
@@ -1096,7 +1136,7 @@ mod tests {
     async fn initialize_then_call_overview_over_http() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1145,6 +1185,85 @@ mod tests {
         );
     }
 
+    /// `[mcp] access` decides what `tools/list` offers over the wire: at the
+    /// default "read" no write tool is listed and calling one is a JSON-RPC
+    /// error (an unknown tool), never a session acted on; at "write" all four
+    /// are listed.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn access_decides_whether_the_write_tools_are_served() {
+        use claude_commander_core::config::McpAccess;
+        const LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        const SEND: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_message","arguments":{"session":"x","message":"hi"}}}"#;
+        const WRITE_TOOLS: [&str; 4] = [
+            "send_message",
+            "create_session",
+            "restart_session",
+            "kill_session",
+        ];
+        for access in [McpAccess::Read, McpAccess::Write] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = crate::handlers::test_support::test_state(&dir);
+            let mcp = McpConfig {
+                access,
+                ..mcp_cfg("mcp-token")
+            };
+            let server = start_local(
+                state.service.clone(),
+                &api_cfg(),
+                AuthConfig::Token("admin".into()),
+                &mcp,
+                &ServerOverrides::default(),
+            )
+            .await
+            .unwrap();
+            let url = server.mcp_url().unwrap();
+            let client = reqwest::Client::new();
+            let rpc = async |body: &'static str| -> serde_json::Value {
+                mcp_post(&client, &url, body)
+                    .bearer_auth("mcp-token")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap()
+            };
+            rpc(INIT).await;
+            let list = rpc(LIST).await;
+            let names: Vec<&str> = list["result"]["tools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{list}"))
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            let call = rpc(SEND).await;
+            match access {
+                McpAccess::Read => {
+                    for tool in WRITE_TOOLS {
+                        assert!(!names.contains(&tool), "{tool} listed at read: {names:?}");
+                    }
+                    assert!(names.contains(&"overview"), "{names:?}");
+                    assert!(call["error"].is_object(), "{call}");
+                    assert!(call["result"].is_null(), "{call}");
+                }
+                McpAccess::Write => {
+                    for tool in WRITE_TOOLS {
+                        assert!(names.contains(&tool), "{tool} missing at write: {names:?}");
+                    }
+                    // Served: the call is answered (no such session), not refused.
+                    assert!(call["error"].is_null(), "{call}");
+                    assert!(
+                        call["result"]["content"][0]["text"]
+                            .as_str()
+                            .is_some_and(|t| t.starts_with("No session matches")),
+                        "{call}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The MCP listener never runs without its token, on any bind — off
     /// loopback it is the only gate, since the tunnel's hop is plain HTTP from
     /// another machine — and `start` never invents one: settling it is
@@ -1180,7 +1299,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let mut mcp = mcp_cfg("mcp-token");
         mcp.bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1209,7 +1328,7 @@ mod tests {
     async fn every_mcp_method_needs_the_token() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1250,7 +1369,7 @@ mod tests {
     async fn without_the_feature_enabled_mcp_does_not_listen() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1413,7 +1532,7 @@ mod tests {
     async fn join_returns_and_stops_the_api_when_the_mcp_listener_stops() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let mut server = start(
+        let mut server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Disabled,

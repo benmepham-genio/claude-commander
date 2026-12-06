@@ -17,7 +17,9 @@ use claude_commander_core::Config;
 use claude_commander_core::api::CommanderService;
 use claude_commander_core::config::{McpConfig, ServerConfig, ServerOverrides};
 use claude_commander_server::auth::AuthConfig;
-use claude_commander_server::embed::{self, EmbeddedServer, McpTokenOutcome, TokenDecision};
+use claude_commander_server::embed::{
+    self, EmbeddedServer, McpRemotes, McpTokenOutcome, TokenDecision,
+};
 use claude_commander_tui::EmbeddedServerStatus;
 use tracing::warn;
 
@@ -154,9 +156,13 @@ pub fn prepare(
 /// server is already running, and killing the TUI over that would be absurd.
 /// Nor does an MCP refusal stop the API: MCP is optional, so the API serves and
 /// the status carries the refusal for the TUI to show.
+///
+/// `remotes` are the servers MCP also answers about when `[mcp]
+/// include_remote_servers` is on.
 pub async fn start(
     service: CommanderService,
     plan: ServePlan,
+    remotes: McpRemotes,
 ) -> (Option<EmbeddedServer>, EmbeddedServerStatus) {
     let ServePlan {
         cfg,
@@ -166,7 +172,7 @@ pub async fn start(
         mcp,
         ..
     } = plan;
-    match embed::start(service, &cfg, auth, &mcp, &overrides).await {
+    match embed::start(service, &cfg, auth, &mcp, &overrides, remotes).await {
         Ok(server) => {
             let status = listening_status(server.url(), token, server.mcp_error());
             (Some(server), status)

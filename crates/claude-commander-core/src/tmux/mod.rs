@@ -16,6 +16,8 @@ mod input;
 mod isolation;
 mod state;
 mod term_input;
+#[cfg(test)]
+pub(crate) mod test_pane;
 
 pub use attach::*;
 pub use capture::*;

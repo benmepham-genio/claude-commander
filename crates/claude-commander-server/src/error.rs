@@ -86,6 +86,9 @@ impl ApiError {
             // Conflicting existing state → 409.
             CoreError::Session(SessionError::AlreadyExists(_))
             | CoreError::Session(SessionError::InvalidState(_))
+            // Running, but its agent has exited: like a stopped session, the
+            // state is what refuses the message, and a restart clears it.
+            | CoreError::Session(SessionError::AgentNotRunning { .. })
             | CoreError::Session(SessionError::MaxSessionsReached(_))
             // A query several sessions match: the request is well-formed but
             // the current set of sessions makes it name more than one. The
@@ -115,6 +118,11 @@ impl ApiError {
             | CoreError::Session(SessionError::InvalidProgram(_))
             | CoreError::Session(SessionError::InvalidEdit(_))
             | CoreError::Session(SessionError::InvalidImage(_))
+            | CoreError::Session(SessionError::InvalidMessage(_))
+            | CoreError::Session(SessionError::PasteNotAccepted { .. })
+            // A message for a session whose program can't take one, like the
+            // paste refusal above: nothing about it will change on a retry.
+            | CoreError::Session(SessionError::NotAnAgent { .. })
             // A refused clone source/destination name is the client's mistake, not
             // a git failure — which is exactly why core gives it its own variant.
             // Its message is redacted at construction (`clone_source_rejected`),
@@ -232,6 +240,22 @@ mod tests {
     fn invalid_program_maps_to_400() {
         let err = ApiError(CoreError::Session(SessionError::InvalidProgram("p".into())));
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A message refused because of the session's program is the program's
+    /// doing (400, like a refused paste); one refused because its agent has
+    /// exited is the session's state (409, like a stopped session).
+    #[test]
+    fn refused_messages_map_to_400_for_the_program_and_409_for_an_exited_agent() {
+        let title = || "t".to_string();
+        let not_agent = ApiError(CoreError::Session(SessionError::NotAnAgent {
+            title: title(),
+        }));
+        assert_eq!(not_agent.status(), StatusCode::BAD_REQUEST);
+        let exited = ApiError(CoreError::Session(SessionError::AgentNotRunning {
+            title: title(),
+        }));
+        assert_eq!(exited.status(), StatusCode::CONFLICT);
     }
 
     #[test]

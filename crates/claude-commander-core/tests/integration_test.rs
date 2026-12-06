@@ -992,6 +992,107 @@ async fn test_create_session_no_remote_falls_back() {
     drop(worktrees_dir);
 }
 
+/// A [`tracing_subscriber::fmt::MakeWriter`] that appends everything written
+/// to a shared buffer, for reading back what was logged.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A create's launch prompt never reaches the logs. It can be a pasted
+/// secret, and over MCP it arrives from the internet-facing portal. The
+/// standalone server logs core at INFO with every enclosing span's fields, so
+/// an `#[instrument]` that records `initial_prompt` printed it beside each
+/// `[timing]` line of the create. Captured at TRACE, with an event for every
+/// new span, so a span field is caught even where nothing is logged inside it.
+/// The current-thread test runtime keeps the create's tasks on this thread,
+/// under the thread-local subscriber.
+///
+/// This pins the span fields only. The session runs `bash`, and
+/// `launch_command` drops the prompt for a shell, so the tmux `new-session`
+/// call never carries it here; the `<command>` placeholder that keeps a
+/// launch command out of tmux's errors and span is pinned separately, by
+/// `a_failed_create_does_not_carry_the_launch_command` in `tmux/executor.rs`.
+#[tokio::test]
+async fn a_create_does_not_log_its_launch_prompt() {
+    if !tmux_available().await {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+
+    let (repo_temp_dir, repo_path) = create_test_repo().await;
+    let state_temp_dir = TempDir::new().unwrap();
+    let worktrees_dir = TempDir::new().unwrap();
+    let config = Config {
+        worktrees_dir: Some(worktrees_dir.path().to_path_buf()),
+        ..Config::default()
+    };
+    let config_store = create_isolated_config_store(&state_temp_dir, config);
+    let store = create_isolated_store(&state_temp_dir);
+    let manager = SessionManager::new(config_store, store.clone(), "");
+    let project_id = manager.add_project(repo_path, None).await.unwrap();
+
+    let log = CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_ansi(false)
+        .with_writer(log.clone())
+        .finish();
+    let secret = "sk-launch-prompt-secret-5150";
+    let session_id = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let session_id = manager
+            .prepare_session(
+                &project_id,
+                "prompted".to_string(),
+                Some("bash".to_string()),
+                None,
+            )
+            .await
+            .unwrap();
+        manager
+            .finalize_session(&session_id, Some(secret.to_string()), None)
+            .await
+            .unwrap()
+    };
+
+    let logged = log.text();
+    assert!(
+        logged.contains("finalize_session_for_provider"),
+        "the capture must have seen the create's span: {logged}"
+    );
+    assert!(!logged.contains(secret), "{logged}");
+
+    let _ = manager.kill_session(&session_id, true).await;
+    drop(repo_temp_dir);
+    drop(state_temp_dir);
+    drop(worktrees_dir);
+}
+
 /// When `--base-branch` matches an existing session's branch in the same
 /// project, the new session should be linked as stacked via
 /// `stack_parent_session_id`. This mirrors the TUI's stacked-create flow.

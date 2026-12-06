@@ -4,7 +4,8 @@ use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
 use claude_commander_core::config::{
-    McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host, invalid_cors_origin,
+    McpAccess, McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host,
+    invalid_cors_origin,
 };
 
 impl App {
@@ -400,6 +401,21 @@ impl App {
                         "Enable MCP",
                         self.config.mcp.enabled,
                         ToggleKey::McpEnabled,
+                    ),
+                    // `[mcp] access`: two levels, so a toggle — on is
+                    // `"write"`, which serves the tools that send messages to
+                    // and create, restart or stop sessions.
+                    SettingsRow::toggle(
+                        MCP_WRITE_TOOLS,
+                        self.config.mcp.access.allows_write(),
+                        ToggleKey::McpWriteTools,
+                    ),
+                    // Extends the MCP token's reach to every remote server, so
+                    // it is opt-in (docs/mcp.md, "Remote servers").
+                    SettingsRow::toggle(
+                        MCP_INCLUDES_REMOTE_SERVERS,
+                        self.config.mcp.include_remote_servers,
+                        ToggleKey::McpIncludeRemoteServers,
                     ),
                     SettingsRow::text(
                         "MCP Bind Address",
@@ -1873,6 +1889,7 @@ impl App {
             ToggleKey::SttPauseMedia => self.config.stt.pause_media = value,
             ToggleKey::TelemetryEnabled => self.config.telemetry.enabled = value,
             ToggleKey::ServerAutoStart => self.config.server.auto_start = value,
+            ToggleKey::McpIncludeRemoteServers => self.config.mcp.include_remote_servers = value,
             ToggleKey::McpEnabled => {
                 let mcp = McpConfig {
                     enabled: value,
@@ -1882,8 +1899,25 @@ impl App {
                     return;
                 }
             }
+            ToggleKey::McpWriteTools => {
+                self.config.mcp.access = if value {
+                    McpAccess::Write
+                } else {
+                    McpAccess::Read
+                };
+            }
         }
-        self.persist_config();
+        if self.persist_config()
+            && let Some(label) = mcp_restart_label(key)
+        {
+            // The MCP listener builds its tools and backends once, when the
+            // server starts, so a running one keeps serving the old setting —
+            // which matters most when the edit revokes write access.
+            self.set_status_message(
+                format!("{label}: takes effect when the server next starts (restart to apply)"),
+                6,
+            );
+        }
     }
 
     /// Adopt edited `[server]` and `[mcp]` tables, unless together they break a
@@ -1941,9 +1975,11 @@ impl App {
     /// A rejected or unsaved write leaves the service's config untouched, so
     /// on failure the cache is reset to it — discarding the edit — and the
     /// user told, never only a log line.
-    pub(super) fn persist_config(&mut self) {
+    ///
+    /// Returns whether the edit was saved.
+    pub(super) fn persist_config(&mut self) -> bool {
         let Err(e) = self.service.update_config(self.config.clone()) else {
-            return;
+            return true;
         };
         warn!("Failed to save config: {}", e);
         self.sync_config_from_service();
@@ -1953,6 +1989,7 @@ impl App {
             format!("Failed to save settings: {e} (change not applied)"),
             Instant::now() + Duration::from_secs(10),
         ));
+        false
     }
 
     /// Switch the settings modal to the next (`forward`) or previous tab,
@@ -3362,6 +3399,22 @@ impl App {
             )),
             footer_area,
         );
+    }
+}
+
+/// The "MCP Write Tools" toggle's label.
+const MCP_WRITE_TOOLS: &str = "MCP Write Tools";
+
+/// The "MCP Includes Remote Servers" toggle's label.
+const MCP_INCLUDES_REMOTE_SERVERS: &str = "MCP Includes Remote Servers";
+
+/// The label of a toggle the running MCP listener only reads when the server
+/// starts, so a change to it needs a restart: `None` for any other toggle.
+fn mcp_restart_label(key: ToggleKey) -> Option<&'static str> {
+    match key {
+        ToggleKey::McpWriteTools => Some(MCP_WRITE_TOOLS),
+        ToggleKey::McpIncludeRemoteServers => Some(MCP_INCLUDES_REMOTE_SERVERS),
+        _ => None,
     }
 }
 

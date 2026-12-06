@@ -14,7 +14,7 @@ use super::*;
 /// an argv list, so it must go through `sh -c` as a single argument. `exec`
 /// replaces that `sh` with the program, avoiding an extra process layer.
 pub(super) fn wrap_in_nix_develop(cmd: &str, flake_ref: &str) -> String {
-    let escaped = lifecycle::shell_escape_single_quote(&format!("exec {cmd}"));
+    let escaped = crate::tmux::shell_escape_single_quote(&format!("exec {cmd}"));
     format!("nix develop {flake_ref} --command sh -c '{escaped}'")
 }
 

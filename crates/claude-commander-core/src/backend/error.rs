@@ -30,6 +30,13 @@ pub enum BackendError {
     #[error("backend unavailable: {reason}")]
     Unavailable { reason: String },
 
+    /// A remote request that ran out of time. Unlike a refused connection it
+    /// may have reached the server and still be running there, so a caller
+    /// relaying a write answers "it may still have happened" rather than "it
+    /// failed". It reads as the unavailability it also is.
+    #[error("backend unavailable: connection timed out")]
+    TimedOut,
+
     /// Authentication was rejected (remote backends). Deliberately carries no
     /// detail so a token can never appear in the message.
     #[error("authentication failed")]
@@ -38,6 +45,10 @@ pub enum BackendError {
     /// The requested resource (session, project, file in diff) does not exist.
     #[error("not found")]
     NotFound,
+
+    /// The remote server has no such route: it is older than the request.
+    #[error("not supported by this server")]
+    Unsupported,
 
     /// The request was malformed or semantically invalid (bad name, program
     /// flags that don't apply, etc.).
@@ -91,6 +102,10 @@ impl From<CoreError> for BackendError {
                 SessionError::InvalidName { .. }
                 | SessionError::InvalidProgram(_)
                 | SessionError::InvalidEdit(_)
+                | SessionError::InvalidMessage(_)
+                | SessionError::PasteNotAccepted { .. }
+                | SessionError::NotAnAgent { .. }
+                | SessionError::AgentNotRunning { .. }
                 | SessionError::FileSelectionRejected { .. }
                 | SessionError::Ambiguous { .. },
             ) => BackendError::InvalidRequest(err.to_string()),
@@ -200,6 +215,18 @@ mod tests {
             BackendError::from(e),
             BackendError::InvalidRequest(_)
         ));
+        // A message refused for the session's program or its exited agent
+        // keeps its sentence, as the server's 400/409 does through a remote.
+        for e in [
+            SessionError::NotAnAgent { title: "t".into() },
+            SessionError::AgentNotRunning { title: "t".into() },
+        ] {
+            let sentence = e.to_string();
+            assert!(matches!(
+                BackendError::from(CoreError::Session(e)),
+                BackendError::InvalidRequest(m) if m.ends_with(&sentence)
+            ));
+        }
         // A selection rejected only for stale hashes keeps its message
         // (which files, and why); one naming a missing file is not-found, as
         // the server's 404 arrives through a remote backend.

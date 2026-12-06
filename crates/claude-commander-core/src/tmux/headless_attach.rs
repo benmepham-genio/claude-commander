@@ -115,7 +115,12 @@ fn resize_window(session_name: &str, client_tty: Option<&str>, tmux_tmpdir: Opti
             continue;
         }
         let mut cmd = std::process::Command::new("tmux");
-        cmd.args(["resize-window", "-t", session_name, "-A"]);
+        cmd.args([
+            "resize-window",
+            "-t",
+            &super::exact_target(session_name),
+            "-A",
+        ]);
         match cmd.with_tmux_tmpdir(tmux_tmpdir).status() {
             Ok(s) if s.success() => return,
             Ok(s) => {
@@ -147,7 +152,13 @@ fn client_attached(
     tmux_tmpdir: Option<&Path>,
 ) -> bool {
     let mut cmd = std::process::Command::new("tmux");
-    cmd.args(["list-clients", "-t", session_name, "-F", "#{client_tty}"]);
+    cmd.args([
+        "list-clients",
+        "-t",
+        &super::exact_target(session_name),
+        "-F",
+        "#{client_tty}",
+    ]);
     match cmd.with_tmux_tmpdir(tmux_tmpdir).output() {
         Ok(out) if out.status.success() => {
             let mut ttys = std::str::from_utf8(&out.stdout).unwrap_or("").lines();
@@ -209,7 +220,12 @@ impl HeadlessAttach {
         // Making each attach the sole client is also the behaviour a remote
         // terminal wants — whoever attaches last drives the size.
         let mut cmd = pty_process::Command::new("tmux")
-            .args(["attach-session", "-d", "-t", session_name])
+            .args([
+                "attach-session",
+                "-d",
+                "-t",
+                &super::exact_target(session_name),
+            ])
             .with_tmux_tmpdir(tmux_tmpdir);
         // `tmux attach` refuses to start (or degrades to no IO) when the
         // inherited TERM is missing or "dumb" — the norm for headless hosts

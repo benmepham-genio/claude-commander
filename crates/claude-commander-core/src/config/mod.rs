@@ -23,8 +23,8 @@ mod view_mode;
 pub use config::*;
 pub use config_store::ConfigStore;
 pub use mcp::{
-    McpConfig, McpConflict, McpConflictKind, default_allowed_hosts, invalid_allowed_host,
-    persist_token as persist_mcp_token,
+    McpAccess, McpConfig, McpConflict, McpConflictKind, default_allowed_hosts,
+    invalid_allowed_host, persist_token as persist_mcp_token,
 };
 pub use server::{
     ServerConfig, ServerOverrides, invalid_cors_origin, persist_token as persist_server_token,

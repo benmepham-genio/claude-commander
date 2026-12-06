@@ -120,7 +120,11 @@ impl SessionManager {
     /// Finalize using the provider snapshotted by the service at the beginning
     /// of the wider create operation. Direct manager callers use
     /// [`Self::finalize_session`], which snapshots at their own operation edge.
-    #[instrument(skip(self))]
+    ///
+    /// `initial_prompt` is kept out of the span: it can be a pasted secret,
+    /// and a span's fields print with every line logged inside it. Pinned by
+    /// the integration test `a_create_does_not_log_its_launch_prompt`.
+    #[instrument(skip(self, initial_prompt))]
     pub(crate) async fn finalize_session_for_provider(
         &self,
         session_id: &SessionId,
@@ -298,31 +302,14 @@ impl SessionManager {
                 session.tmux_session_name.clone()
             };
 
-            // Build a single positional prompt arg combining stack context (for
-            // stacked sessions) and any user-provided initial prompt. Harnesses that
-            // accept a positional prompt (Claude, Codex) take exactly one, so both
-            // parts are merged; harnesses that don't (a bare shell) get neither.
-            let accepts_prompt = AgentKind::from_program(&program).accepts_positional_prompt();
-            let launch_cmd = {
-                let mut prompt_parts: Vec<String> = Vec::new();
-                if let Some(pb) = stack_parent_branch.as_deref()
-                    && accepts_prompt
-                {
-                    prompt_parts.push(crate::git::hosting::stack_instruction(provider, pb));
-                }
-                if let Some(ref user_prompt) = initial_prompt
-                    && accepts_prompt
-                {
-                    prompt_parts.push(user_prompt.clone());
-                }
-                if prompt_parts.is_empty() {
-                    program.clone()
-                } else {
-                    let combined = prompt_parts.join("\n\n");
-                    let escaped = shell_escape_single_quote(&combined);
-                    format!("{program} '{escaped}'")
-                }
-            };
+            let stack_instruction = stack_parent_branch
+                .as_deref()
+                .map(|pb| crate::git::hosting::stack_instruction(provider, pb));
+            let launch_cmd = launch_command(
+                &program,
+                stack_instruction.as_deref(),
+                initial_prompt.as_deref(),
+            );
             let launch_cmd = program_with_session_name(&launch_cmd, &title);
             let launch_cmd = self.maybe_wrap_nix_develop(&launch_cmd, &worktree_info.path);
 
@@ -1016,6 +1003,42 @@ pub fn program_with_agent_flags(
     }
 }
 
+/// The command a new session's pane runs: `program`, followed by one
+/// positional prompt combining stack context (for a stacked session) and the
+/// caller's initial prompt. Harnesses that accept a positional prompt take
+/// exactly one, so both parts are merged; harnesses that don't (a bare shell)
+/// get neither.
+pub(super) fn launch_command(
+    program: &str,
+    stack_instruction: Option<&str>,
+    initial_prompt: Option<&str>,
+) -> String {
+    if !AgentKind::from_program(program).accepts_positional_prompt() {
+        return program.to_string();
+    }
+    let parts: Vec<&str> = stack_instruction
+        .into_iter()
+        .chain(initial_prompt)
+        .collect();
+    if parts.is_empty() {
+        return program.to_string();
+    }
+    // `--` ends the agent's options, so a prompt starting with `-` is still
+    // the prompt rather than a flag. Checked offline (no network namespace,
+    // so nothing reaches an API) with `<agent> -- --<flag>=bogus`, which runs
+    // the agent with that text as its prompt where `<agent> --<flag>=bogus`
+    // refuses the bad flag value: claude 2.1.337 (`--permission-mode`; also
+    // `claude -p -- …` tries to send it rather than saying no prompt was
+    // given), omp 18.12.5 (`--mode`, `--thinking`) and muse-code 1.4.14
+    // (`--provider`, `--approval-mode`, `--yolo`). Muse still answers a
+    // `--help` or `--version` after `--` (it reads those before parsing),
+    // which prints and exits. Codex is not installed here: codex-rs parses
+    // with clap, which ends options at `--` as muse's clap does, but that is
+    // untested against codex itself.
+    let escaped = crate::tmux::shell_escape_single_quote(&parts.join("\n\n"));
+    format!("{program} -- '{escaped}'")
+}
+
 /// Inject `-n <session_title>` into a Claude command so the Claude Code
 /// session is named to match the Claude Commander session.
 ///
@@ -1024,17 +1047,13 @@ pub(super) fn program_with_session_name(program: &str, session_title: &str) -> S
     if !AgentKind::from_program(program).is_claude() || session_title.is_empty() {
         return program.to_string();
     }
-    let escaped = shell_escape_single_quote(session_title);
+    let escaped = crate::tmux::shell_escape_single_quote(session_title);
     let mut parts = program.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap();
     match parts.next() {
         Some(rest) => format!("{cmd} -n '{escaped}' {rest}"),
         None => format!("{cmd} -n '{escaped}'"),
     }
-}
-
-pub(super) fn shell_escape_single_quote(s: &str) -> String {
-    s.replace('\'', "'\\''")
 }
 
 /// Choose the launch command when recreating a session's tmux pane: the
@@ -1216,6 +1235,39 @@ mod lifecycle_tests {
             ),
             "opencode --model anthropic/claude-sonnet-4-5"
         );
+    }
+
+    // --- launch_command ---
+
+    /// The prompt follows `--`, so one starting with `-` is the prompt and
+    /// never an agent flag: `claude '--dangerously-skip-permissions'` would
+    /// otherwise launch with every permission prompt skipped.
+    #[test]
+    fn launch_command_puts_the_prompt_after_double_dash() {
+        for program in ["claude", "codex", "omp", "muse-code", "claude --model opus"] {
+            assert_eq!(
+                launch_command(program, None, Some("--dangerously-skip-permissions")),
+                format!("{program} -- '--dangerously-skip-permissions'"),
+            );
+        }
+        assert_eq!(
+            launch_command("claude", Some("Stack on main"), Some("it's")),
+            "claude -- 'Stack on main\n\nit'\\''s'"
+        );
+    }
+
+    #[test]
+    fn launch_command_without_a_prompt_is_the_program() {
+        assert_eq!(launch_command("claude", None, None), "claude");
+        // A program that takes no positional prompt gets neither part.
+        assert_eq!(launch_command("bash", Some("x"), Some("hi")), "bash");
+    }
+
+    /// The session name goes in front, so the prompt stays last, after `--`.
+    #[test]
+    fn session_name_goes_before_double_dash() {
+        let cmd = program_with_session_name(&launch_command("claude", None, Some("-p")), "T");
+        assert_eq!(cmd, "claude -n 'T' -- '-p'");
     }
 
     // --- program_with_session_name ---

@@ -860,7 +860,7 @@ fn display_message_args(target: &str, text: &str, hold: bool) -> Vec<String> {
     let mut args = vec![
         "display-message".to_string(),
         "-t".to_string(),
-        target.to_string(),
+        super::exact_target(target),
     ];
     if hold {
         args.push("-d".to_string());
@@ -2048,11 +2048,11 @@ mod tests {
         // leave the delay to tmux's `display-time`.
         assert_eq!(
             display_message_args("cc-1", "● Dictating…", true),
-            ["display-message", "-t", "cc-1", "-d", "0", "● Dictating…"]
+            ["display-message", "-t", "=cc-1:", "-d", "0", "● Dictating…"]
         );
         assert_eq!(
             display_message_args("cc-1", "Typed", false),
-            ["display-message", "-t", "cc-1", "Typed"]
+            ["display-message", "-t", "=cc-1:", "Typed"]
         );
     }
 

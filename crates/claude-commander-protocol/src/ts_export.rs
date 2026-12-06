@@ -57,6 +57,7 @@ fn export_into(dir: &Path) {
         api::SessionDetail,
         api::NewComment,
         api::ToggleReviewed,
+        api::SendMessageRequest,
         api::DiffSide,
         api::ReviewSnapshot,
         api::CreateSessionOpts,

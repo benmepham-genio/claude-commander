@@ -49,6 +49,41 @@ pub enum SessionError {
     #[error("Invalid program: {0}")]
     InvalidProgram(String),
 
+    /// A message for a session's agent that is not plain, sendable text
+    /// ([`claude_commander_protocol::message::normalize_message`]). Its own `Display` is
+    /// already a sentence, so it is shown as-is.
+    #[error("{0}")]
+    InvalidMessage(#[from] claude_commander_protocol::message::MessageRejection),
+
+    /// A multi-line or tabbed message for an agent whose program has not
+    /// asked for bracketed paste, so a paste would reach it a line at a time,
+    /// each line submitted. `title` is the session's. tmux before 3.7 cannot
+    /// report the flag at all, so there every agent reads as not having asked;
+    /// `tmux_cannot_tell` is set then, and only then does the answer say so.
+    #[error(
+        "{title}'s program does not accept pasted text, so it can't take line breaks or tabs; send it as one line.{}",
+        if *.tmux_cannot_tell { " (tmux older than 3.7 can't tell whether it does.)" } else { "" }
+    )]
+    PasteNotAccepted {
+        title: String,
+        tmux_cannot_tell: bool,
+    },
+
+    /// A message for a session whose program is not a recognised agent
+    /// ([`AgentKind::Unknown`](crate::agent::AgentKind::Unknown): a bare
+    /// shell, or an agent this build does not know). A shell would run what
+    /// is typed into it as a command, so messages only go to agents.
+    #[error("{title} isn't running a recognised agent, so messages can't be typed into it.")]
+    NotAnAgent { title: String },
+
+    /// A message for a session whose agent is no longer running: its pane's
+    /// program has exited (the pane is kept, dead, by `remain-on-exit`) or
+    /// its terminal has gone. Restarting the session brings the agent back.
+    #[error(
+        "{title}'s agent is no longer running, so it can't take a message. Restart the session first."
+    )]
+    AgentNotRunning { title: String },
+
     /// A session-editor draft the planner refused (an empty name, a section,
     /// base or program that isn't on offer). Deliberately not
     /// [`InvalidProgram`](Self::InvalidProgram): most of what the planner
@@ -177,6 +212,13 @@ impl From<claude_commander_protocol::paste::ImageRejection> for Error {
 impl From<crate::session::SetBaseRejection> for Error {
     fn from(e: crate::session::SetBaseRejection) -> Self {
         Error::Session(SessionError::InvalidBase(e))
+    }
+}
+
+/// The same hop for a refused agent message.
+impl From<claude_commander_protocol::message::MessageRejection> for Error {
+    fn from(e: claude_commander_protocol::message::MessageRejection) -> Self {
+        Error::Session(SessionError::InvalidMessage(e))
     }
 }
 
@@ -405,6 +447,28 @@ mod tests {
             id: SessionId::from_uuid(uuid::Uuid::from_u128(n)),
             title: title.to_string(),
         }
+    }
+
+    /// The hedge about older tmux is said only where the tmux could not
+    /// report the paste flag; on 3.7+ the flag is authoritative.
+    #[test]
+    fn paste_not_accepted_hedges_only_when_tmux_cannot_tell() {
+        let sure = SessionError::PasteNotAccepted {
+            title: "task".into(),
+            tmux_cannot_tell: false,
+        };
+        assert_eq!(
+            sure.to_string(),
+            "task's program does not accept pasted text, so it can't take line breaks or tabs; send it as one line."
+        );
+        let unsure = SessionError::PasteNotAccepted {
+            title: "task".into(),
+            tmux_cannot_tell: true,
+        };
+        assert_eq!(
+            unsure.to_string(),
+            "task's program does not accept pasted text, so it can't take line breaks or tabs; send it as one line. (tmux older than 3.7 can't tell whether it does.)"
+        );
     }
 
     #[test]

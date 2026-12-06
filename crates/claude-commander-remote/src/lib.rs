@@ -60,6 +60,11 @@
 //! backoff), read by the TUI via [`RemoteBackend::connection_state`] /
 //! [`RemoteBackend::connection_feed`] after an
 //! [`as_any`](claude_commander_core::backend::CommanderBackend::as_any) downcast.
+//!
+//! A backend built with [`RemoteBackend::on_demand`] (the MCP listener's, via
+//! [`RemoteBackend::on_demand_factory`]) runs no poller: its change feed never
+//! moves and it reports no connection health, and every read is a request
+//! made when called.
 
 mod attach;
 mod backend;

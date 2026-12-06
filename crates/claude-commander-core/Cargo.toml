@@ -216,3 +216,6 @@ tempfile = "3.27"
 pretty_assertions = "1.4"
 # Set file mtimes deterministically (paste-image prune test)
 filetime = "0.2"
+# Capture tracing output in a test, to check what a create logs (a launch prompt
+# must never appear). Dev-only: subscribing stays the binaries' job.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

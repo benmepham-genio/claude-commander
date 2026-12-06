@@ -733,7 +733,7 @@ mod tests {
         std::fs::write(
             &config_path,
             "[mcp]\nenabled = true\nbind = \"0.0.0.0\"\nport = 9001\ntoken = \"mcp-sekret\"\n\
-             allowed_hosts = [\"cc.example.com\"]\n",
+             allowed_hosts = [\"cc.example.com\"]\naccess = \"write\"\ninclude_remote_servers = true\n",
         )
         .unwrap();
 
@@ -743,10 +743,12 @@ mod tests {
 
         let reloaded = Config::load_from_path(&config_path).unwrap();
         assert!(reloaded.mcp.enabled);
+        assert!(reloaded.mcp.include_remote_servers);
         assert_eq!(reloaded.mcp.bind.to_string(), "0.0.0.0");
         assert_eq!(reloaded.mcp.port, 9001);
         assert_eq!(reloaded.mcp.token.as_deref(), Some("mcp-sekret"));
         assert_eq!(reloaded.mcp.allowed_hosts, ["cc.example.com"]);
+        assert_eq!(reloaded.mcp.access, crate::config::McpAccess::Write);
         assert_eq!(reloaded.ui_refresh_fps, 30, "the edit itself must land");
     }
 

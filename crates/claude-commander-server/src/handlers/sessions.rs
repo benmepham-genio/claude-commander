@@ -15,7 +15,7 @@ use claude_commander_core::api::{
     CreateSessionOpts, PreviewData, PreviewTarget, SessionInfo, SetSessionBase,
     SetSessionBaseOutcome,
 };
-use claude_commander_protocol::api::{CreatedId, MarkUnread, PatchSession};
+use claude_commander_protocol::api::{CreatedId, MarkUnread, PatchSession, SendMessageRequest};
 use serde::Deserialize;
 
 use crate::error::ApiError;
@@ -126,6 +126,21 @@ pub async fn restart(
 ) -> Result<StatusCode, ApiError> {
     let id = parse_session_id(&id)?;
     run_local(move || async move { state.service.restart_session(&id).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /sessions/{id}/message` → `send_message` → 204: type the message into
+/// the session's agent and submit it. A message the shared rules refuse is a
+/// 400, a stopped session a 409. `SafeJson`, not `Json`: the message is
+/// whatever the user dictated, which can be a pasted secret, and serde's
+/// rejection of a wrong-shaped body would quote it back.
+pub async fn send_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    SafeJson(req): SafeJson<SendMessageRequest>,
+) -> Result<StatusCode, ApiError> {
+    let id = parse_session_id(&id)?;
+    state.service.send_message(&id, &req.message).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -288,6 +303,7 @@ mod tests {
             .route("/sessions/{q}/pane", get(super::pane))
             .route("/sessions/{id}/kill", post(super::kill))
             .route("/sessions/{id}/restart", post(super::restart))
+            .route("/sessions/{id}/message", post(super::send_message))
             .route("/sessions/{id}/restart-fresh", post(super::restart_fresh))
             .route(
                 "/sessions/{id}",
@@ -365,6 +381,93 @@ mod tests {
                 && msg.contains(&format!("{ABCD_2} (login)")),
             "the message must name the candidates: {msg}"
         );
+    }
+
+    /// POST a JSON body to `uri` on `router`.
+    async fn post_json(
+        router: Router,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, Vec<u8>) {
+        let req = axum::http::Request::post(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        crate::handlers::test_support::send(router, req).await
+    }
+
+    /// `POST /sessions/{id}/message`: an unknown session is a 404, a message
+    /// the shared rules refuse a 400 (before any tmux), so is one for a
+    /// session whose program is not a recognised agent, and a stopped
+    /// session — no pane to type into — a 409.
+    #[tokio::test]
+    async fn send_message_statuses() {
+        let dir = TempDir::new().unwrap();
+        let (state, id) = seeded_state(&dir);
+        let router = router(state.clone());
+        let unknown = claude_commander_core::session::SessionId::new();
+        let msg = |m: &str| serde_json::json!({ "message": m });
+
+        let (status, _) = post_json(
+            router.clone(),
+            &format!("/sessions/{}/message", unknown.as_uuid()),
+            msg("hi"),
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // A control character, a shell or slash command, and a bidi override
+        // are all the shared rules' refusals.
+        for refused in ["stop\u{3}", "!ls ~", "/clear", "a\u{202E}b"] {
+            let (status, body) = post_json(
+                router.clone(),
+                &format!("/sessions/{}/message", id.as_uuid()),
+                msg(refused),
+            )
+            .await;
+            assert_eq!(
+                status,
+                400,
+                "{refused:?}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        state
+            .service
+            .store()
+            .mutate(move |s| s.get_session_mut(&id).unwrap().program = "bash".into())
+            .await
+            .unwrap();
+        let (status, body) = post_json(
+            router.clone(),
+            &format!("/sessions/{}/message", id.as_uuid()),
+            msg("echo hi"),
+        )
+        .await;
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        assert!(
+            String::from_utf8_lossy(&body).contains("isn't running a recognised agent"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        state
+            .service
+            .store()
+            .mutate(move |s| {
+                s.get_session_mut(&id).unwrap().status =
+                    claude_commander_core::SessionStatus::Stopped;
+            })
+            .await
+            .unwrap();
+        let (status, _) = post_json(
+            router,
+            &format!("/sessions/{}/message", id.as_uuid()),
+            msg("hi"),
+        )
+        .await;
+        assert_eq!(status, 409);
     }
 
     #[tokio::test]

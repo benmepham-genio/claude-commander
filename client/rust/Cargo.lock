@@ -652,6 +652,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "claude-commander-remote"
+version = "0.40.0"
+dependencies = [
+ "async-trait",
+ "claude-commander-client",
+ "claude-commander-core",
+ "claude-commander-protocol",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "claude-commander-server"
 version = "0.40.0"
 dependencies = [
@@ -659,6 +671,7 @@ dependencies = [
  "clap",
  "claude-commander-core",
  "claude-commander-protocol",
+ "claude-commander-remote",
  "claude-commander-viewmodel",
  "futures",
  "mime_guess",

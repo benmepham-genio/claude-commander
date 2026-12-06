@@ -57,38 +57,6 @@ fn finish_attach<E: std::fmt::Display>(result: std::result::Result<AttachResult,
     }
 }
 
-/// The remote-backend factory injected into the TUI. Keeps core free of a
-/// dependency on the HTTP client crate: core hands each `[[remote_servers]]`
-/// config entry to this closure, which maps it to a `RemoteServerSpec` and
-/// builds a `RemoteBackend`. A construction failure (malformed URL, etc.) is
-/// surfaced as a `BackendError` that the TUI renders as a degraded server.
-fn remote_backend_factory() -> claude_commander_core::backend::RemoteBackendFactory {
-    std::sync::Arc::new(build_remote_backend)
-}
-
-/// Build a `RemoteBackend` for one `[[remote_servers]]` config entry, boxed as
-/// the object-safe `CommanderBackend`. Shared by the TUI's backend factory and
-/// the CLI's `--remote` path so both map a config entry to a client the same
-/// way. A construction failure (malformed URL, etc.) surfaces as a
-/// `BackendError`.
-fn build_remote_backend(
-    cfg: &claude_commander_core::config::RemoteServerConfig,
-) -> claude_commander_core::backend::BResult<
-    std::sync::Arc<dyn claude_commander_core::backend::CommanderBackend>,
-> {
-    use claude_commander_remote::{RemoteBackend, RemoteServerSpec, SecretString};
-    let spec = RemoteServerSpec {
-        name: cfg.name.clone(),
-        base_url: cfg.url.clone(),
-        token: cfg.token.clone().map(SecretString::new),
-    };
-    let backend = RemoteBackend::new(spec)?;
-    Ok(std::sync::Arc::new(backend)
-        as std::sync::Arc<
-            dyn claude_commander_core::backend::CommanderBackend,
-        >)
-}
-
 /// Resolve a `CommanderBackend` for a one-shot CLI command. `remote` is the
 /// value of a `--remote <name>` flag: `None` builds the in-process
 /// [`LocalBackend`] (the historical CLI behaviour), `Some(name)` looks the name
@@ -109,7 +77,9 @@ fn resolve_cli_backend(
         }
         Some(name) => {
             let server = config.find_remote_server(name)?.clone();
-            Ok(build_remote_backend(&server)?)
+            Ok(std::sync::Arc::new(
+                claude_commander_remote::RemoteBackend::from_config(&server)?,
+            ))
         }
     }
 }
@@ -379,7 +349,7 @@ async fn main() -> Result<()> {
                 config_store,
                 store,
                 frontend(),
-                remote_backend_factory(),
+                claude_commander_remote::RemoteBackend::factory(),
                 cli_reference(),
             );
 
@@ -396,7 +366,17 @@ async fn main() -> Result<()> {
             // the terminal frontend depend on axum.
             let _server = match plan {
                 Some(plan) => {
-                    let (guard, status) = serve::start(app.service_handle(), plan).await;
+                    // The MCP listener builds its own clients for the remote
+                    // servers (only with `[mcp] include_remote_servers`)
+                    // rather than borrowing the tree's: those live inside
+                    // `App` and are replaced on a config reload. On-demand
+                    // ones: the tools read a remote when a call needs it, so
+                    // no poller runs for it in between.
+                    let remotes = claude_commander_server::embed::McpRemotes {
+                        servers: config.remote_servers.clone(),
+                        factory: claude_commander_remote::RemoteBackend::on_demand_factory(),
+                    };
+                    let (guard, status) = serve::start(app.service_handle(), plan, remotes).await;
                     app.set_embedded_server(status);
                     guard
                 }
@@ -752,7 +732,9 @@ async fn main() -> Result<()> {
             match remote {
                 Some(name) => {
                     let server = config.find_remote_server(&name)?.clone();
-                    let backend = build_remote_backend(&server)?;
+                    let backend = std::sync::Arc::new(
+                        claude_commander_remote::RemoteBackend::from_config(&server)?,
+                    );
                     execute_remote_attach(backend, &session, triggers).await;
                 }
                 None => {

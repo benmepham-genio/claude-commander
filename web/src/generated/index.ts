@@ -68,6 +68,7 @@ export * from "./ReviewDecision";
 export * from "./ReviewSnapshot";
 export * from "./ReviewedToggle";
 export * from "./ScanResponse";
+export * from "./SendMessageRequest";
 export * from "./ServerControl";
 export * from "./ServerStatus";
 export * from "./SessionDetail";

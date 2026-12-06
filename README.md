@@ -85,7 +85,8 @@ In the TUI:
 
 See the full [keyboard shortcuts](#keyboard-shortcuts) below, and the
 [Usage guide](docs/usage.md) for CLI commands, PR stacks, and AI summaries. To ask
-Claude about your sessions (including by voice), see [MCP](docs/mcp.md).
+Claude about your sessions (including by voice), or let it act on them, see
+[MCP](docs/mcp.md).
 
 ## Reference
 

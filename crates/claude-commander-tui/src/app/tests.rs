@@ -1215,6 +1215,8 @@ fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
     let keys: Vec<SettingKey> = rows.iter().map(|r| r.key).collect();
     for key in [
         SettingKey::from(ToggleKey::McpEnabled),
+        ToggleKey::McpWriteTools.into(),
+        ToggleKey::McpIncludeRemoteServers.into(),
         ServerKey::McpBind.into(),
         ServerKey::McpPort.into(),
         ServerKey::McpAllowedHosts.into(),
@@ -1229,6 +1231,30 @@ fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
             r.key
         );
     }
+}
+
+/// `[mcp] access` is a two-level switch, shown as a toggle: on serves the
+/// write tools, off (the default) does not, and the edit persists.
+#[test]
+fn mcp_write_tools_toggle_sets_access() {
+    use claude_commander_core::config::McpAccess;
+    let mut app = make_test_app();
+    let row = |app: &App| {
+        app.build_settings_rows(SettingsTab::Server)
+            .into_iter()
+            .find(|r| r.key == SettingKey::from(ToggleKey::McpWriteTools))
+            .expect("MCP write tools row")
+    };
+    assert_eq!(app.config.mcp.access, McpAccess::Read);
+    assert_eq!(row(&app).kind, SettingsRowKind::Toggle(false));
+
+    app.apply_bool_setting(ToggleKey::McpWriteTools, true);
+    assert_eq!(app.config.mcp.access, McpAccess::Write);
+    assert_eq!(row(&app).kind, SettingsRowKind::Toggle(true));
+    assert_eq!(app.service.read_config().mcp.access, McpAccess::Write);
+
+    app.apply_bool_setting(ToggleKey::McpWriteTools, false);
+    assert_eq!(app.config.mcp.access, McpAccess::Read);
 }
 
 #[test]
@@ -1261,6 +1287,65 @@ fn mcp_settings_edits_round_trip_into_config() {
     assert!(row.placeholder);
     app.apply_settings_edit(ServerKey::McpAllowedHosts, row.editor_initial_value());
     assert!(app.config.mcp.allowed_hosts.is_empty());
+}
+
+/// The remote-servers toggle sits with the other MCP rows, starts off (the
+/// default), and flips `[mcp] include_remote_servers` without touching the
+/// rest of the table.
+#[test]
+fn mcp_include_remote_servers_toggle_round_trips_into_config() {
+    let mut app = make_test_app();
+    let rows = app.build_settings_rows(SettingsTab::Server);
+    let at = |key: SettingKey| rows.iter().position(|r| r.key == key).unwrap();
+    let toggle = at(ToggleKey::McpIncludeRemoteServers.into());
+    assert_eq!(
+        toggle,
+        at(ToggleKey::McpWriteTools.into()) + 1,
+        "after MCP Write Tools, itself beside Enable MCP"
+    );
+    assert_eq!(
+        at(ToggleKey::McpWriteTools.into()),
+        at(ToggleKey::McpEnabled.into()) + 1
+    );
+    assert!(!app.config.mcp.include_remote_servers);
+
+    app.apply_bool_setting(ToggleKey::McpIncludeRemoteServers, true);
+    assert!(app.config.mcp.include_remote_servers);
+    assert!(!app.config.mcp.enabled, "only the one field changes");
+    app.apply_bool_setting(ToggleKey::McpIncludeRemoteServers, false);
+    assert!(!app.config.mcp.include_remote_servers);
+}
+
+/// The MCP listener reads `access` and `include_remote_servers` once, when
+/// the server starts, so flipping either says the change takes effect then —
+/// a revoked write access included. Other toggles say nothing of the kind.
+#[test]
+fn mcp_listener_toggles_say_they_take_effect_on_the_next_start() {
+    let mut app = make_test_app();
+    let status = |app: &App| app.ui_state.status_message.as_ref().map(|(m, _)| m.clone());
+    for (key, label) in [
+        (ToggleKey::McpWriteTools, "MCP Write Tools"),
+        (
+            ToggleKey::McpIncludeRemoteServers,
+            "MCP Includes Remote Servers",
+        ),
+    ] {
+        for value in [true, false] {
+            app.ui_state.status_message = None;
+            app.apply_bool_setting(key, value);
+            assert_eq!(
+                status(&app).as_deref(),
+                Some(
+                    format!("{label}: takes effect when the server next starts (restart to apply)")
+                        .as_str()
+                ),
+                "{key:?} = {value}"
+            );
+        }
+    }
+    app.ui_state.status_message = None;
+    app.apply_bool_setting(ToggleKey::RoundedBorders, false);
+    assert_eq!(status(&app), None);
 }
 
 /// Open the settings modal on `tab` with the `key` row selected and press

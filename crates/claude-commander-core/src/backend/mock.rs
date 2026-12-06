@@ -66,6 +66,11 @@ pub struct MockBackend {
     reconciled: Mutex<Vec<SessionId>>,
     /// Sessions passed to [`Self::restart_session`], for routing asserts.
     restarted: Mutex<Vec<SessionId>>,
+    /// Sessions passed to [`Self::kill_session`], for routing asserts.
+    killed: Mutex<Vec<SessionId>>,
+    /// `(session, message)` pairs passed to [`Self::send_message`], for
+    /// call-recording asserts.
+    sent_messages: Mutex<Vec<(SessionId, String)>>,
     /// Sessions passed to [`Self::restart_session_fresh`], for routing asserts.
     /// Kept separate from `restarted` so a test can tell a fresh (no-resume)
     /// restart from a resuming one — the whole point of the Reset command.
@@ -134,6 +139,26 @@ pub struct MockBackend {
     /// one to its snapshot (and bumps the change feed), so a test sees the
     /// effect a real backend would have.
     workspace_calls: Mutex<Vec<MockWorkspaceCall>>,
+    /// Per-session payloads served by [`Self::preview`], set by
+    /// [`Self::set_preview`]; a session without one answers `NotFound`.
+    previews: Mutex<HashMap<SessionId, PreviewData>>,
+    /// Sessions passed to [`Self::preview`] (and so to the trait's
+    /// preview-backed default reads), for routing asserts.
+    previewed: Mutex<Vec<SessionId>>,
+    /// When set, the queries ([`Self::snapshot`], [`Self::agent_states`],
+    /// [`Self::preview`]) sleep this long first: a slow server.
+    delay: Mutex<Option<std::time::Duration>>,
+    /// When set, the session actions ([`Self::create_session`],
+    /// [`Self::send_message`], [`Self::restart_session`],
+    /// [`Self::kill_session`]) sleep this long first, then do what they do: a
+    /// server slow to act, whose reads are still quick.
+    write_delay: Mutex<Option<std::time::Duration>>,
+    /// When set, [`Self::send_message`] answers `Unsupported`: a server too old
+    /// to have the message route.
+    no_message_route: Mutex<bool>,
+    /// When set, the session actions fail as a remote client's own request
+    /// timeout does ([`BackendError::TimedOut`]).
+    writes_time_out: Mutex<bool>,
     conn_tx: watch::Sender<ConnectionState>,
     conn_rx: watch::Receiver<ConnectionState>,
     gen_tx: watch::Sender<u64>,
@@ -161,6 +186,8 @@ impl MockBackend {
             created: Mutex::new(Vec::new()),
             reconciled: Mutex::new(Vec::new()),
             restarted: Mutex::new(Vec::new()),
+            killed: Mutex::new(Vec::new()),
+            sent_messages: Mutex::new(Vec::new()),
             reset: Mutex::new(Vec::new()),
             program_changes: Mutex::new(Vec::new()),
             session_edits: Mutex::new(Vec::new()),
@@ -193,6 +220,12 @@ impl MockBackend {
             ensured_ids: Mutex::new(HashMap::new()),
             project_add_workspaces: Mutex::new(Vec::new()),
             workspace_calls: Mutex::new(Vec::new()),
+            previews: Mutex::new(HashMap::new()),
+            previewed: Mutex::new(Vec::new()),
+            delay: Mutex::new(None),
+            write_delay: Mutex::new(None),
+            no_message_route: Mutex::new(false),
+            writes_time_out: Mutex::new(false),
             conn_tx,
             conn_rx,
             gen_tx,
@@ -205,6 +238,54 @@ impl MockBackend {
     pub fn set_connection(&self, state: ConnectionState) {
         let _ = self.conn_tx.send(state);
         self.gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Serve `preview` for session `id` from [`Self::preview`].
+    pub fn set_preview(&self, id: SessionId, preview: PreviewData) {
+        self.previews.lock().unwrap().insert(id, preview);
+    }
+
+    /// Sessions passed to [`Self::preview`], in call order.
+    pub fn previewed_sessions(&self) -> Vec<SessionId> {
+        self.previewed.lock().unwrap().clone()
+    }
+
+    /// Make the queries take `delay` before answering (a slow server).
+    pub fn set_delay(&self, delay: std::time::Duration) {
+        *self.delay.lock().unwrap() = Some(delay);
+    }
+
+    /// Wait out any [`Self::set_delay`].
+    async fn pause(&self) {
+        sleep_for(&self.delay).await;
+    }
+
+    /// Make the session actions take `delay` before acting (a server slow
+    /// to act); the queries are unaffected.
+    pub fn set_write_delay(&self, delay: std::time::Duration) {
+        *self.write_delay.lock().unwrap() = Some(delay);
+    }
+
+    /// Wait out any [`Self::set_write_delay`], then fail as a timed-out
+    /// request if [`Self::set_writes_time_out`] is on.
+    async fn pause_write(&self) -> BResult<()> {
+        sleep_for(&self.write_delay).await;
+        if *self.writes_time_out.lock().unwrap() {
+            return Err(BackendError::TimedOut);
+        }
+        Ok(())
+    }
+
+    /// Make the session actions fail as a remote client's request timeout
+    /// does: the request may have reached the server.
+    pub fn set_writes_time_out(&self, on: bool) {
+        *self.writes_time_out.lock().unwrap() = on;
+    }
+
+    /// Make [`Self::send_message`] answer `Unsupported`, as a server
+    /// predating `POST /api/sessions/{id}/message` does.
+    pub fn set_no_message_route(&self, missing: bool) {
+        *self.no_message_route.lock().unwrap() = missing;
     }
 
     /// Make every query fail with `Unavailable` (a downed server).
@@ -257,6 +338,17 @@ impl MockBackend {
     /// Sessions passed to [`Self::restart_session`], in call order.
     pub fn restarted_sessions(&self) -> Vec<SessionId> {
         self.restarted.lock().unwrap().clone()
+    }
+
+    /// Sessions passed to [`Self::kill_session`], in call order.
+    pub fn killed_sessions(&self) -> Vec<SessionId> {
+        self.killed.lock().unwrap().clone()
+    }
+
+    /// `(session, message)` pairs passed to [`Self::send_message`], in call
+    /// order — as given, before any normalisation.
+    pub fn sent_messages(&self) -> Vec<(SessionId, String)> {
+        self.sent_messages.lock().unwrap().clone()
     }
 
     /// Sessions passed to [`Self::restart_session_fresh`], in call order.
@@ -420,6 +512,14 @@ impl MockBackend {
     }
 }
 
+/// Sleep for `delay`'s duration, if one is set.
+async fn sleep_for(delay: &Mutex<Option<std::time::Duration>>) {
+    let delay = *delay.lock().unwrap();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+}
+
 #[async_trait]
 impl CommanderBackend for MockBackend {
     fn descriptor(&self) -> BackendDescriptor {
@@ -448,11 +548,13 @@ impl CommanderBackend for MockBackend {
     }
 
     async fn snapshot(&self) -> BResult<Snapshot> {
+        self.pause().await;
         self.guard()?;
         Ok(self.snapshot.lock().unwrap().clone())
     }
 
     async fn agent_states(&self, fresh: bool) -> BResult<AgentStatesSnapshot> {
+        self.pause().await;
         self.agent_states_calls.lock().unwrap().push(fresh);
         let gate = self.fresh_states_gate.lock().unwrap().clone();
         if fresh && let Some(gate) = gate {
@@ -471,8 +573,19 @@ impl CommanderBackend for MockBackend {
         Ok(None)
     }
 
-    async fn preview(&self, _target: PreviewTarget) -> BResult<PreviewData> {
-        self.unimpl()
+    async fn preview(&self, target: PreviewTarget) -> BResult<PreviewData> {
+        self.pause().await;
+        self.guard()?;
+        let PreviewTarget::Session { id, .. } = target else {
+            return self.unimpl();
+        };
+        self.previewed.lock().unwrap().push(id);
+        self.previews
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or(BackendError::NotFound)
     }
 
     async fn branch_diff(&self, _id: SessionId) -> BResult<String> {
@@ -498,6 +611,7 @@ impl CommanderBackend for MockBackend {
     }
 
     async fn create_session(&self, opts: CreateSessionOpts) -> BResult<SessionId> {
+        self.pause_write().await?;
         self.guard()?;
         self.created.lock().unwrap().push(opts);
         let id = SessionId::new();
@@ -529,13 +643,27 @@ impl CommanderBackend for MockBackend {
         Ok(())
     }
 
-    async fn kill_session(&self, _id: SessionId) -> BResult<()> {
-        self.guard()
+    async fn kill_session(&self, id: SessionId) -> BResult<()> {
+        self.pause_write().await?;
+        self.guard()?;
+        self.killed.lock().unwrap().push(id);
+        Ok(())
     }
 
     async fn restart_session(&self, id: SessionId) -> BResult<()> {
+        self.pause_write().await?;
         self.guard()?;
         self.restarted.lock().unwrap().push(id);
+        Ok(())
+    }
+
+    async fn send_message(&self, id: SessionId, message: String) -> BResult<()> {
+        self.pause_write().await?;
+        self.guard()?;
+        if *self.no_message_route.lock().unwrap() {
+            return Err(BackendError::Unsupported);
+        }
+        self.sent_messages.lock().unwrap().push((id, message));
         Ok(())
     }
 

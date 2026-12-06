@@ -392,7 +392,13 @@ impl App {
         // server, an un-targeted switch can yank someone else's client to this
         // session and leave ours where it was.
         match tokio::process::Command::new("tmux")
-            .args(["switch-client", "-c", client_tty, "-t", &target])
+            .args([
+                "switch-client",
+                "-c",
+                client_tty,
+                "-t",
+                &claude_commander_core::tmux::exact_target(&target),
+            ])
             .status()
             .await
         {
@@ -423,7 +429,12 @@ impl App {
 /// the voice-input feedback already makes.
 async fn display_message_in_pane(target: &str, msg: &str) {
     let _ = tokio::process::Command::new("tmux")
-        .args(["display-message", "-t", target, msg])
+        .args([
+            "display-message",
+            "-t",
+            &claude_commander_core::tmux::exact_target(target),
+            msg,
+        ])
         .status()
         .await;
 }

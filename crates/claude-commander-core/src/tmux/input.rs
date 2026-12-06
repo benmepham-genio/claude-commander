@@ -135,8 +135,9 @@ impl InputForwarder {
         forwarder
     }
 
-    /// Queue an input event (non-blocking)
-    #[instrument(skip(self))]
+    /// Queue an input event (non-blocking). The event is kept out of the
+    /// span: an [`InputEvent::Text`] is typed text, which can be a secret.
+    #[instrument(skip(self, event))]
     pub async fn send(&self, event: InputEvent) -> Result<()> {
         {
             let mut queue = self.queue.lock().await;

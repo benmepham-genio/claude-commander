@@ -31,6 +31,13 @@ claude-commander-viewmodel = { path = "../claude-commander-viewmodel" }
 # so drop core's default `audio` feature and its ALSA-linked rodio/cpal/hound.
 claude-commander-core = { path = "../claude-commander-core", default-features = false }
 claude-commander-protocol = { path = "../claude-commander-protocol" }
+# The remote client. A normal dependency, so the library links it too, but
+# only the binary (`src/main.rs`) uses it: it builds the `[[remote_servers]]`
+# backends MCP answers about with `[mcp] include_remote_servers`, and injects
+# them into the library as a factory exactly as the TUI gets its own. No
+# library code names this crate. claude-commander-remote's tests depend on this
+# crate in turn, a dev-dependency cycle Cargo allows, as for test-support below.
+claude-commander-remote = { path = "../claude-commander-remote" }
 
 # Async runtime
 tokio = { workspace = true }
@@ -85,6 +92,12 @@ mcp = ["dep:rmcp"]
 # dev-dependency cycle (test-support depends on this crate); Cargo allows it
 # because it only closes through this crate's test targets, not its library.
 claude-commander-test-support = { path = "../claude-commander-test-support" }
+# `MockBackend` stands in for remote servers in the MCP tests. Dev-only, so
+# `test-support` never reaches a release build (and it makes telemetry inert in
+# this crate's tests, beside the fixtures' own `telemetry.enabled = false`).
+claude-commander-core = { path = "../claude-commander-core", default-features = false, features = [
+    "test-support",
+] }
 tempfile = "3.27"
 # Embed `webui/` in debug test builds too (by default a debug build reads it
 # from disk at request time), so the router tests assert what actually ships.

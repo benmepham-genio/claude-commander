@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use claude_commander_client::{
-    ConnectionFeed, PollConfig, Poller, RemoteClient, RemoteServerSpec, spawn_poller,
+    ConnectionFeed, PollConfig, Poller, RemoteClient, RemoteServerSpec, SecretString, spawn_poller,
 };
 use claude_commander_core::api::{
     AgentStatesSnapshot, BranchInfo, CreateOptions, CreateSessionOpts, DiffSide, NewComment,
@@ -25,9 +25,10 @@ use claude_commander_core::api::{
 };
 use claude_commander_core::backend::{
     AttachConnection, AttachKind, BResult, BackendCapabilities, BackendChangeFeed,
-    BackendDescriptor, BackendKind, CommanderBackend, ConnectionState,
+    BackendDescriptor, BackendKind, CommanderBackend, ConnectionState, RemoteBackendFactory,
 };
 use claude_commander_core::comment::{ApplyOutcome, Comment};
+use claude_commander_core::config::RemoteServerConfig;
 use claude_commander_core::session::{ProjectId, ScanResult, SessionId};
 use claude_commander_protocol::api::ReviewedFileMark;
 use claude_commander_protocol::github::{CloneJob, CloneJobId, CloneRequest, GithubRepo};
@@ -42,13 +43,27 @@ use crate::error::into_backend_error;
 /// A [`CommanderBackend`] that drives a remote `claude-commander-server` over
 /// HTTP + WebSocket. Construct with [`RemoteBackend::new`]; the change-feed and
 /// connection health are served by a background [`Poller`] spawned at
-/// construction and aborted when the backend is dropped.
+/// construction and aborted when the backend is dropped. A caller that only
+/// asks questions when it needs the answers (the MCP listener) constructs it
+/// with [`RemoteBackend::on_demand`] instead, and no poller runs.
 ///
 /// The poll task holds the `Arc<RemoteClient>` — never the `RemoteBackend`
 /// itself — so there's no reference cycle.
 pub struct RemoteBackend {
     client: Arc<RemoteClient>,
-    poller: Poller,
+    liveness: Liveness,
+}
+
+/// How a [`RemoteBackend`] keeps up with its server.
+enum Liveness {
+    /// A background poller drives the change feed and connection health.
+    Polled(Poller),
+    /// Nothing runs between requests. The change feed never moves; its sender
+    /// is held so that waiting on it waits forever rather than ending at once.
+    OnDemand {
+        _generation: tokio::sync::watch::Sender<u64>,
+        feed: tokio::sync::watch::Receiver<u64>,
+    },
 }
 
 impl RemoteBackend {
@@ -60,24 +75,90 @@ impl RemoteBackend {
         Self::with_config(spec, PollConfig::default())
     }
 
+    /// [`Self::new`] for one `[[remote_servers]]` config entry: the one mapping
+    /// from config to client that every frontend (the TUI's tree, the CLI's
+    /// `--remote`, the MCP listener) shares.
+    pub fn from_config(cfg: &RemoteServerConfig) -> BResult<Self> {
+        Self::new(spec_for(cfg))
+    }
+
+    /// The [`RemoteBackendFactory`] the TUI injects into its `App` so that
+    /// code never depends on this crate: [`Self::from_config`], boxed as a
+    /// `CommanderBackend`.
+    pub fn factory() -> RemoteBackendFactory {
+        Self::factory_of(Self::new)
+    }
+
+    /// The [`RemoteBackendFactory`] for a caller that only asks when it needs
+    /// an answer — the MCP listener, which reads each remote once per tool
+    /// call: [`Self::on_demand`] per config entry, so no poller runs for a
+    /// remote between calls.
+    pub fn on_demand_factory() -> RemoteBackendFactory {
+        Self::factory_of(Self::on_demand)
+    }
+
+    /// The factory that builds each config entry's backend with `build`,
+    /// boxed as a `CommanderBackend`.
+    fn factory_of(build: fn(RemoteServerSpec) -> BResult<Self>) -> RemoteBackendFactory {
+        Arc::new(move |cfg| Ok(Arc::new(build(spec_for(cfg))?) as Arc<dyn CommanderBackend>))
+    }
+
     /// Like [`Self::new`], with an explicit poll cadence + backoff (tests inject
     /// a fast interval; a frontend wires this from config).
     pub fn with_config(spec: RemoteServerSpec, config: PollConfig) -> BResult<Self> {
         let client = Arc::new(RemoteClient::new(spec).map_err(into_backend_error)?);
         let poller = spawn_poller(Arc::clone(&client), config);
-        Ok(Self { client, poller })
+        Ok(Self {
+            client,
+            liveness: Liveness::Polled(poller),
+        })
     }
 
-    /// The current connection health (cheap; no `.await`). The TUI reaches this
-    /// via [`CommanderBackend::as_any`] downcast to render the server header.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.poller.connection_state()
+    /// A backend with no poller: every method is a request made when called.
+    /// Its [`change_feed`](CommanderBackend::change_feed) never moves and it
+    /// has no connection health ([`Self::connection_state`] is `None`), so it
+    /// suits a caller that never watches either. Needs no runtime to build.
+    pub fn on_demand(spec: RemoteServerSpec) -> BResult<Self> {
+        let client = Arc::new(RemoteClient::new(spec).map_err(into_backend_error)?);
+        let (generation, feed) = tokio::sync::watch::channel(0);
+        Ok(Self {
+            client,
+            liveness: Liveness::OnDemand {
+                _generation: generation,
+                feed,
+            },
+        })
+    }
+
+    fn poller(&self) -> Option<&Poller> {
+        match &self.liveness {
+            Liveness::Polled(poller) => Some(poller),
+            Liveness::OnDemand { .. } => None,
+        }
+    }
+
+    /// The current connection health (cheap; no `.await`), or `None` for an
+    /// [on-demand](Self::on_demand) backend, which does not track it. The TUI
+    /// reaches this via [`CommanderBackend::as_any`] downcast to render the
+    /// server header.
+    pub fn connection_state(&self) -> Option<ConnectionState> {
+        self.poller().map(Poller::connection_state)
     }
 
     /// A reactive watch on the connection health, mirroring the change-feed's
-    /// shape, for the TUI wiring that renders health as it changes.
-    pub fn connection_feed(&self) -> ConnectionFeed {
-        self.poller.connection_feed()
+    /// shape, for the TUI wiring that renders health as it changes; `None` for
+    /// an [on-demand](Self::on_demand) backend.
+    pub fn connection_feed(&self) -> Option<ConnectionFeed> {
+        self.poller().map(Poller::connection_feed)
+    }
+}
+
+/// The client spec for one `[[remote_servers]]` entry.
+fn spec_for(cfg: &RemoteServerConfig) -> RemoteServerSpec {
+    RemoteServerSpec {
+        name: cfg.name.clone(),
+        base_url: cfg.url.clone(),
+        token: cfg.token.clone().map(SecretString::new),
     }
 }
 
@@ -119,13 +200,17 @@ impl CommanderBackend for RemoteBackend {
     }
 
     fn change_feed(&self) -> BackendChangeFeed {
-        BackendChangeFeed::new(self.poller.generation_watch())
+        match &self.liveness {
+            Liveness::Polled(poller) => BackendChangeFeed::new(poller.generation_watch()),
+            Liveness::OnDemand { feed, .. } => BackendChangeFeed::new(feed.clone()),
+        }
     }
 
     fn connection_watch(&self) -> Option<tokio::sync::watch::Receiver<ConnectionState>> {
         // Expose the poller's connection watch so the TUI renders this server's
-        // health live (Connecting → Connected → Degraded) in its header.
-        Some(self.poller.connection_watch())
+        // health live (Connecting → Connected → Degraded) in its header. An
+        // on-demand backend tracks none.
+        self.poller().map(Poller::connection_watch)
     }
 
     // `startup_reconcile`, `reconcile_sections`, `reconcile_one_section`,
@@ -299,6 +384,13 @@ impl CommanderBackend for RemoteBackend {
             .await
             .map_err(into_backend_error)
     }
+    async fn send_message(&self, id: SessionId, message: String) -> BResult<()> {
+        self.client
+            .send_message(id, message)
+            .await
+            .map_err(into_backend_error)
+    }
+
     async fn paste_image(&self, id: SessionId, png: Vec<u8>) -> BResult<()> {
         self.client
             .paste_image(id, png)
@@ -1026,6 +1118,27 @@ mod tests {
         assert!(matches!(err, BackendError::NotFound), "got {err:?}");
     }
 
+    /// `send_message` crosses the wire to the session's owning server: an
+    /// unknown session is its 404, and a refused message never leaves.
+    #[tokio::test]
+    async fn send_message_routes_to_the_server() {
+        let (addr, _service, _d, _w) = serve_disabled().await;
+        let backend = RemoteBackend::with_config(spec(addr, None), idle_config()).unwrap();
+        let err = backend
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::NotFound), "got {err:?}");
+        let err = backend
+            .send_message(SessionId::new(), "\x1b[A".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BackendError::InvalidRequest(_)),
+            "got {err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn paste_image_non_image_is_invalid_request() {
         let (addr, _service, _d, _w) = serve_disabled().await;
@@ -1177,6 +1290,60 @@ mod tests {
         );
     }
 
+    /// An on-demand backend (what the MCP listener builds) runs no poller:
+    /// its change feed never moves and it has no connection watch. Every
+    /// read MCP makes is a direct request — the workspace, the agent states
+    /// (served from the server's own cache) and a session's preview — so all
+    /// of them still answer.
+    #[tokio::test]
+    async fn an_on_demand_backend_reads_without_a_poller() {
+        let (addr, service, _d, _w) = serve_disabled().await;
+        let project = Project::new("repo", PathBuf::from("/tmp/repo"), "main");
+        let session = WorktreeSession::new(
+            project.id,
+            "task",
+            "branch-task",
+            PathBuf::from("/tmp/wt"),
+            "claude",
+        );
+        let sid = session.id;
+        service
+            .store()
+            .mutate(move |state| {
+                state.add_project(project);
+                state.add_session(session);
+            })
+            .await
+            .unwrap();
+
+        let backend = RemoteBackend::on_demand(spec(addr, None)).unwrap();
+        assert!(backend.connection_watch().is_none());
+        assert!(backend.connection_state().is_none());
+
+        let (projects, sessions) = backend.projects_and_sessions().await.unwrap();
+        assert_eq!((projects.len(), sessions.len()), (1, 1));
+        assert_eq!(sessions[0].session_id, sid);
+        backend.agent_states(false).await.unwrap();
+        backend
+            .preview(PreviewTarget::Session {
+                id: sid,
+                lines: Some(5),
+            })
+            .await
+            .unwrap();
+
+        // A polled backend's feed bumps on its first poll, well inside this
+        // window; an on-demand one's never does.
+        let mut feed = backend.change_feed();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), feed.changed())
+                .await
+                .is_err(),
+            "an on-demand backend must not poll"
+        );
+        assert_eq!(feed.generation(), 0);
+    }
+
     #[tokio::test]
     async fn poller_bumps_change_feed_on_state_change() {
         let (addr, service, _d, _w) = serve_disabled().await;
@@ -1213,10 +1380,10 @@ mod tests {
     async fn connection_state_reflects_reachability() {
         let (addr, _service, _d, _w) = serve_disabled().await;
         let backend = RemoteBackend::with_config(spec(addr, None), fast_config()).unwrap();
-        let mut feed = backend.connection_feed();
+        let mut feed = backend.connection_feed().unwrap();
         // Starts Connecting, then the first poll moves it to Connected.
         loop {
-            if backend.connection_state() == ConnectionState::Connected {
+            if backend.connection_state() == Some(ConnectionState::Connected) {
                 break;
             }
             tokio::time::timeout(Duration::from_secs(3), feed.changed())
@@ -1227,9 +1394,12 @@ mod tests {
         // A backend pointed at nothing goes Degraded.
         let dead = unused_addr().await;
         let bad = RemoteBackend::with_config(spec(dead, None), fast_config()).unwrap();
-        let mut bad_feed = bad.connection_feed();
+        let mut bad_feed = bad.connection_feed().unwrap();
         loop {
-            if matches!(bad.connection_state(), ConnectionState::Degraded { .. }) {
+            if matches!(
+                bad.connection_state(),
+                Some(ConnectionState::Degraded { .. })
+            ) {
                 break;
             }
             tokio::time::timeout(Duration::from_secs(3), bad_feed.changed())

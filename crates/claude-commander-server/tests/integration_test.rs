@@ -898,3 +898,84 @@ async fn drain_until_close(
     };
     let _ = tokio::time::timeout(timeout, fut).await;
 }
+
+/// `POST /api/sessions` with a prompt starting with `-` launches the agent
+/// with that text as its prompt, after `--`, never as a flag:
+/// `claude '--dangerously-skip-permissions'` would otherwise start an agent
+/// that asks no permission. The agent is a stand-in named `claude` (so it is
+/// treated as Claude Code) that writes the arguments it was given, one per
+/// line, and then waits.
+#[tokio::test]
+async fn a_dash_prompt_reaches_the_agent_after_double_dash() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !tmux_available().await {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+
+    let (repo_temp_dir, repo_path) = create_test_repo().await;
+    let data_dir = TempDir::new().unwrap();
+    let worktrees_dir = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let argv_file = bin_dir.path().join("argv");
+    let agent = bin_dir.path().join("claude");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec sleep 60\n",
+            argv_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state = test_state(&data_dir, &worktrees_dir);
+    let service = state.service.clone();
+    let addr = spawn_server(state).await;
+    let base = format!("http://{addr}/api");
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/projects"))
+        .json(&serde_json::json!({ "path": repo_path }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    let prompt = "--dangerously-skip-permissions";
+    let resp = client
+        .post(format!("{base}/sessions"))
+        .json(&serde_json::json!({
+            "project_path": repo_path,
+            "title": "dash-prompt",
+            "program": agent,
+            "initial_prompt": prompt,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let created: serde_json::Value = resp.json().await.unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let mut argv = String::new();
+    for _ in 0..100 {
+        argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+        if argv.ends_with('\n') {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let args: Vec<&str> = argv.lines().collect();
+    assert_eq!(
+        args.last_chunk::<2>(),
+        Some(&["--", prompt]),
+        "the prompt must follow `--`: {args:?}"
+    );
+
+    let id =
+        claude_commander_core::session::SessionId::from_uuid(uuid::Uuid::parse_str(&id).unwrap());
+    let _ = service.kill_session(&id).await;
+    drop(repo_temp_dir);
+}

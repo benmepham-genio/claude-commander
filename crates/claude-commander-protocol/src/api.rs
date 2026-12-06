@@ -118,6 +118,31 @@ pub struct NewComment {
     pub comment: String,
 }
 
+/// `POST /api/sessions/{id}/message`: text to type into the session's agent
+/// and submit. The rules it must meet (plain text, at most
+/// [`MAX_MESSAGE_CHARS`](crate::message::MAX_MESSAGE_CHARS)) are
+/// [`crate::message::normalize_message`]'s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SendMessageRequest {
+    pub message: String,
+}
+
+/// How long, in seconds, a client gives a session create before giving up
+/// on it — and so how long a caller relaying one (MCP's `create_session` on a
+/// remote) waits before answering that the session may still have been
+/// created. Long, because creating one fetches the repository, adds a
+/// worktree and pulls its LFS objects before answering, and giving up does
+/// not cancel the request: a caller told "failed" would retry and get a
+/// second session.
+pub const CREATE_SESSION_WAIT_SECS: u64 = 120;
+
+/// How long, in seconds, a client gives sending a message to, restarting or
+/// stopping a session. As long as a read gets, though more is happening: a
+/// restart relaunches the agent, and a message waits its turn behind any
+/// other being typed into that session.
+pub const SESSION_ACTION_WAIT_SECS: u64 = 30;
+
 /// Request to toggle (or set) a file's reviewed mark. Carries only the display
 /// path — the server resolves the file in the *current* review diff and hashes
 /// that, so clients never echo (or cache) the full `FileDiff` and a mark can't

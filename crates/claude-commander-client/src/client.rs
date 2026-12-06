@@ -79,8 +79,9 @@ const REVIEW_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// re-anchors every comment, then detects the agent's state and sends keys into
 /// tmux — but still well under [`REQUEST_TIMEOUT`].
 const APPLY_COMMENTS_TIMEOUT: Duration = Duration::from_secs(20);
-/// Per-request bound for `GET /github/repos`, the one route that runs *longer*
-/// than [`REQUEST_TIMEOUT`] rather than shorter.
+/// Per-request bound for `GET /github/repos`, one of the routes that run
+/// *longer* than [`REQUEST_TIMEOUT`] rather than shorter (creating a session
+/// is the other — see [`Budgets`]).
 ///
 /// The value is
 /// [`REPO_LIST_HTTP_TIMEOUT_SECS`](claude_commander_protocol::github::REPO_LIST_HTTP_TIMEOUT_SECS),
@@ -96,6 +97,34 @@ const APPLY_COMMENTS_TIMEOUT: Duration = Duration::from_secs(20);
 const REPO_LIST_TIMEOUT: Duration =
     Duration::from_secs(claude_commander_protocol::github::REPO_LIST_HTTP_TIMEOUT_SECS);
 
+/// The timeouts a [`RemoteClient`] is built with: the client-wide ceiling,
+/// and the per-request budgets of the session writes a caller relays. Fixed
+/// at [`Self::DEFAULT`] outside tests; a test scales them down to prove the
+/// ordering in milliseconds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Budgets {
+    /// The client-wide ceiling ([`REQUEST_TIMEOUT`]).
+    pub(crate) request: Duration,
+    /// `create_session`'s budget
+    /// ([`CREATE_SESSION_WAIT_SECS`](claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS)).
+    pub(crate) create_session: Duration,
+    /// The budget to send a message to, restart or stop a session
+    /// ([`SESSION_ACTION_WAIT_SECS`](claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS)).
+    pub(crate) session_action: Duration,
+}
+
+impl Budgets {
+    pub(crate) const DEFAULT: Self = Self {
+        request: REQUEST_TIMEOUT,
+        create_session: Duration::from_secs(
+            claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS,
+        ),
+        session_action: Duration::from_secs(
+            claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS,
+        ),
+    };
+}
+
 /// The transport client for one remote `claude-commander-server`: the HTTP
 /// client, the resolved base URL, and the (redacted) bearer token. Cloneable via
 /// `Arc`; the poll task holds an `Arc` of this — never of the adapter backend —
@@ -105,6 +134,7 @@ pub struct RemoteClient {
     client: Client,
     base: Url,
     token: Option<SecretString>,
+    budgets: Budgets,
 }
 
 impl RemoteClient {
@@ -112,6 +142,11 @@ impl RemoteClient {
     /// malformed `base_url` or an un-buildable HTTP client — the first
     /// *reachability* result surfaces later through the poller, not here.
     pub fn new(spec: RemoteServerSpec) -> ClientResult<Self> {
+        Self::with_budgets(spec, Budgets::DEFAULT)
+    }
+
+    /// [`Self::new`] with the given timeouts.
+    pub(crate) fn with_budgets(spec: RemoteServerSpec, budgets: Budgets) -> ClientResult<Self> {
         let base = Url::parse(&spec.base_url)
             .map_err(|e| ClientError::InvalidRequest(format!("invalid server url: {e}")))?;
         if base.cannot_be_a_base() || base.host().is_none() {
@@ -130,7 +165,7 @@ impl RemoteClient {
         }
         let client = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(budgets.request)
             .build()
             .map_err(|e| ClientError::Unavailable {
                 reason: format!("could not build http client: {e}"),
@@ -140,6 +175,7 @@ impl RemoteClient {
             client,
             base,
             token: spec.token,
+            budgets,
         })
     }
 
@@ -335,14 +371,34 @@ impl RemoteClient {
 
     /// POST with no body, discarding the (204/empty) response.
     async fn post_empty_ok(&self, url: Url) -> ClientResult<()> {
-        let response = self.send(self.client.post(url)).await?;
+        self.post_empty_ok_within(url, self.budgets.request).await
+    }
+
+    /// [`Self::post_empty_ok`] with a per-request `timeout` replacing the
+    /// client-wide ceiling (the session writes — see [`Budgets`]).
+    async fn post_empty_ok_within(&self, url: Url, timeout: Duration) -> ClientResult<()> {
+        let response = self.send(self.client.post(url).timeout(timeout)).await?;
         self.check(response).await?;
         Ok(())
     }
 
     /// POST a JSON body, discarding the (204) response.
     async fn post_json_ok<B: Serialize>(&self, url: Url, body: &B) -> ClientResult<()> {
-        let response = self.send(self.client.post(url).json(body)).await?;
+        self.post_json_ok_within(url, body, self.budgets.request)
+            .await
+    }
+
+    /// [`Self::post_json_ok`] with a per-request `timeout` replacing the
+    /// client-wide ceiling (the session writes — see [`Budgets`]).
+    async fn post_json_ok_within<B: Serialize>(
+        &self,
+        url: Url,
+        body: &B,
+        timeout: Duration,
+    ) -> ClientResult<()> {
+        let response = self
+            .send(self.client.post(url).json(body).timeout(timeout))
+            .await?;
         self.check(response).await?;
         Ok(())
     }
@@ -566,25 +622,44 @@ impl RemoteClient {
 
     // -- Session mutations --
 
+    // The session writes below run on their own budgets ([`Budgets`]). A
+    // caller relaying one (MCP's write tools) waits exactly that long: a
+    // timeout here is ClientError::TimedOut, which it answers with "may
+    // still have happened" rather than as a failure to retry.
+
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
-        let env: CreatedId<SessionId> = self.post_json(self.endpoint(&["sessions"]), &opts).await?;
+        let env: CreatedId<SessionId> = self
+            .post_json_within(
+                self.endpoint(&["sessions"]),
+                &opts,
+                self.budgets.create_session,
+            )
+            .await?;
         Ok(env.id)
     }
 
     pub async fn kill_session(&self, id: SessionId) -> ClientResult<()> {
-        self.post_empty_ok(self.session_url(id, &["kill"])).await
+        self.post_empty_ok_within(self.session_url(id, &["kill"]), self.budgets.session_action)
+            .await
     }
 
     pub async fn restart_session(&self, id: SessionId) -> ClientResult<()> {
-        self.post_empty_ok(self.session_url(id, &["restart"])).await
+        self.post_empty_ok_within(
+            self.session_url(id, &["restart"]),
+            self.budgets.session_action,
+        )
+        .await
     }
 
     /// Restart a session with a *fresh* agent conversation — the server relaunches
     /// the pane without the agent's resume flag, whatever its own
     /// `resume_session` config says.
     pub async fn restart_session_fresh(&self, id: SessionId) -> ClientResult<()> {
-        self.post_empty_ok(self.session_url(id, &["restart-fresh"]))
-            .await
+        self.post_empty_ok_within(
+            self.session_url(id, &["restart-fresh"]),
+            self.budgets.session_action,
+        )
+        .await
     }
 
     pub async fn delete_session(&self, id: SessionId) -> ClientResult<()> {
@@ -729,6 +804,29 @@ impl RemoteClient {
             format.content_type(),
         )
         .await
+    }
+
+    /// Type `message` into a session's agent and submit it
+    /// (`POST /sessions/{id}/message`). The message is checked against the
+    /// shared contract ([`claude_commander_protocol::message::normalize_message`])
+    /// first, so a refused one is a local [`ClientError::InvalidRequest`]
+    /// without a round trip; the server checks it again. A server older than
+    /// the route is [`ClientError::Unsupported`], told apart from a missing
+    /// session by [`error::not_found_or_unsupported`].
+    pub async fn send_message(&self, id: SessionId, message: String) -> ClientResult<()> {
+        claude_commander_protocol::message::normalize_message(&message)
+            .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
+        let request = self
+            .client
+            .post(self.session_url(id, &["message"]))
+            .json(&claude_commander_protocol::api::SendMessageRequest { message })
+            .timeout(self.budgets.session_action);
+        let response = self.send(request).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(error::not_found_or_unsupported(response).await);
+        }
+        self.check(response).await?;
+        Ok(())
     }
 
     pub async fn mark_read(&self, id: SessionId) -> ClientResult<()> {
@@ -883,10 +981,9 @@ impl RemoteClient {
     /// server's 503 for a missing backing tool, as with tmux), which a frontend can
     /// word as "install gh on the server" rather than as a generic failure.
     ///
-    /// **The only route that outlasts [`REQUEST_TIMEOUT`], and it has to.** The
-    /// server runs `gh api --paginate` under its own budget
-    /// ([`DEFAULT_REPO_LIST_TIMEOUT_SECS`], 90s by default) — more than the 30s
-    /// ceiling every other request gets. Under that ceiling a large account's
+    /// **Outlasts [`REQUEST_TIMEOUT`], and has to.** The server runs `gh api
+    /// --paginate` under its own budget ([`DEFAULT_REPO_LIST_TIMEOUT_SECS`],
+    /// 90s by default) — more than the 30s ceiling a read gets. Under that ceiling a large account's
     /// listing surfaced as a transport timeout, i.e. "the server is down", when
     /// the server was merely still paginating; and giving up here does nothing
     /// about the `gh` on the far side, so each retry stacked another one. So this
@@ -1402,6 +1499,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn send_message_rejects_a_refused_message_without_a_request() {
+        for message in ["  ", "stop\x03", "/compact", "!ls", "a\u{2066}b"] {
+            let err = unreachable_client()
+                .send_message(SessionId::new(), message.into())
+                .await
+                .expect_err("a refused message must not be sent");
+            assert!(
+                matches!(err, ClientError::InvalidRequest(_)),
+                "{message:?}: expected a local InvalidRequest, got {err:?}"
+            );
+        }
+        // A plain message goes to the wire (nothing listens, so it fails there).
+        let err = unreachable_client()
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
+    }
+
     /// An accepted image still goes to the wire — proving the local check gates
     /// on content, not on every call.
     #[tokio::test]
@@ -1584,5 +1701,179 @@ mod session_edit_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_write_timeout_tests {
+    use super::*;
+    use axum::{Json, Router, http::StatusCode, routing::post};
+
+    /// The session writes a caller relays (create, send a message, restart,
+    /// stop) each run on their own per-request budget
+    /// ([`claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS`],
+    /// [`claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS`]) rather
+    /// than the client-wide ceiling, and a request that runs out of time is
+    /// [`ClientError::TimedOut`], which the relaying caller (MCP's write
+    /// tools) answers as "may still have happened".
+    ///
+    /// Scaled down: a 50 ms ceiling, 5 s write budgets, a server that answers
+    /// after 300 ms. A request on the ceiling alone (`mark_read`) times out;
+    /// the writes do not. Loopback only.
+    #[tokio::test]
+    async fn session_writes_outlast_the_client_ceiling() {
+        async fn slow() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let created = SessionId::new();
+        let app = Router::new()
+            .route(
+                "/api/sessions",
+                post(move || async move {
+                    slow().await;
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({ "id": created })),
+                    )
+                }),
+            )
+            .route(
+                "/api/sessions/{id}/{action}",
+                post(|| async {
+                    slow().await;
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let served = crate::test_server::serve(app).await;
+        let client = RemoteClient::with_budgets(
+            RemoteServerSpec {
+                name: "slow".into(),
+                base_url: format!("http://{}", served.addr),
+                token: None,
+            },
+            Budgets {
+                request: Duration::from_millis(50),
+                create_session: Duration::from_secs(5),
+                session_action: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let id = SessionId::new();
+
+        let late = client.mark_read(id).await;
+        assert!(
+            matches!(late, Err(ClientError::TimedOut)),
+            "the client-wide ceiling should have expired at 50ms: {late:?}"
+        );
+        let opts = CreateSessionOpts {
+            project_path: "/repo".into(),
+            title: "slow".into(),
+            program: None,
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: None,
+            section: None,
+            stack_parent: None,
+        };
+        assert_eq!(client.create_session(opts).await.unwrap(), created);
+        client.send_message(id, "hello".into()).await.unwrap();
+        client.restart_session(id).await.unwrap();
+        client.restart_session_fresh(id).await.unwrap();
+        client.kill_session(id).await.unwrap();
+    }
+
+    /// A 404 from the message route is a missing session only when the
+    /// error envelope says so (`kind: "session"`). A server without the route
+    /// answers with the `/api` fallback's `kind: "route"` (v0.38 on) or a
+    /// bare 404 (before), and either is `Unsupported`. Loopback only.
+    #[tokio::test]
+    async fn a_message_404_tells_a_missing_session_from_a_missing_route() {
+        async fn answer_with(app: Router) -> ClientError {
+            let served = crate::test_server::serve(app).await;
+            RemoteClient::new(RemoteServerSpec {
+                name: "old".into(),
+                base_url: format!("http://{}", served.addr),
+                token: None,
+            })
+            .unwrap()
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err()
+        }
+        let envelope = |kind: &'static str| {
+            Router::new().route(
+                "/api/sessions/{id}/message",
+                post(move || async move {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": { "kind": kind, "message": "gone" } })),
+                    )
+                }),
+            )
+        };
+        let gone = answer_with(envelope("session")).await;
+        assert!(matches!(gone, ClientError::NotFound), "{gone:?}");
+        let fallback = answer_with(envelope("route")).await;
+        assert!(matches!(fallback, ClientError::Unsupported), "{fallback:?}");
+        let bare = answer_with(Router::new()).await;
+        assert!(matches!(bare, ClientError::Unsupported), "{bare:?}");
+    }
+
+    /// A message the session refuses — a 400 for a program that is not an
+    /// agent, a 409 for an agent that has exited — is an `InvalidRequest`
+    /// carrying the server's sentence: a definite refusal, never the
+    /// `TimedOut` a relaying caller answers as "may still have happened".
+    /// Loopback only.
+    #[tokio::test]
+    async fn a_refused_message_is_an_invalid_request_with_the_reason() {
+        for (status, why) in [
+            (
+                StatusCode::BAD_REQUEST,
+                "s isn't running a recognised agent",
+            ),
+            (StatusCode::CONFLICT, "s's agent is no longer running"),
+        ] {
+            let app = Router::new().route(
+                "/api/sessions/{id}/message",
+                post(move || async move {
+                    (
+                        status,
+                        Json(serde_json::json!({ "error": { "kind": "session", "message": why } })),
+                    )
+                }),
+            );
+            let served = crate::test_server::serve(app).await;
+            let err = RemoteClient::new(RemoteServerSpec {
+                name: "refuses".into(),
+                base_url: format!("http://{}", served.addr),
+                token: None,
+            })
+            .unwrap()
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, ClientError::InvalidRequest(m) if m == why),
+                "{status}: {err:?}"
+            );
+        }
+    }
+
+    /// The write budgets are the waits the protocol states, so a relaying
+    /// caller's "did not answer within …" names the time this client gave.
+    #[test]
+    fn write_budgets_are_the_protocol_waits() {
+        let b = Budgets::DEFAULT;
+        assert_eq!(
+            b.create_session.as_secs(),
+            claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS
+        );
+        assert_eq!(
+            b.session_action.as_secs(),
+            claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS
+        );
+        assert!(b.create_session > b.request);
     }
 }

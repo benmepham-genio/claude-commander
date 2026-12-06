@@ -143,6 +143,10 @@ impl CommanderBackend for PlaceholderBackend {
         self.unavailable()
     }
 
+    async fn send_message(&self, _id: SessionId, _message: String) -> BResult<()> {
+        self.unavailable()
+    }
+
     async fn restart_session_fresh(&self, _id: SessionId) -> BResult<()> {
         self.unavailable()
     }

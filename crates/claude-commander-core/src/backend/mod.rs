@@ -53,6 +53,7 @@ use crate::api::{
     SessionDetail, SetSessionBaseOutcome, Snapshot,
 };
 use crate::comment::ApplyOutcome;
+use crate::git::{ComposedDiff, UntrackedCoverage};
 use crate::session::{ProjectId, SessionId};
 use claude_commander_protocol::api::ReviewedFileMark;
 use claude_commander_protocol::github::{CloneJob, CloneJobId, CloneRequest, GithubRepo};
@@ -610,6 +611,70 @@ pub trait CommanderBackend: Send + Sync {
     /// used for the AI summary.
     async fn branch_diff(&self, id: SessionId) -> BResult<String>;
 
+    // -- Answer-shaped reads (the MCP tools) --
+    //
+    // Narrow reads for a caller that answers one question about a session
+    // rather than drawing a tree. Each has a default over the routes every
+    // server already serves (`snapshot`, `preview_part`), so a remote backend
+    // needs no new endpoint; `LocalBackend` overrides them with the service's
+    // direct reads.
+
+    /// Every project and session (stopped included). The default takes them
+    /// from [`Self::snapshot`]; `LocalBackend` reads both under one lock,
+    /// without the snapshot's tool and code-host probes.
+    async fn projects_and_sessions(
+        &self,
+    ) -> BResult<(
+        Vec<claude_commander_protocol::api::ProjectInfo>,
+        Vec<claude_commander_protocol::api::SessionInfo>,
+    )> {
+        let snapshot = self.snapshot().await?;
+        Ok((snapshot.projects, snapshot.sessions))
+    }
+
+    /// A one-line summary of what session `id` has changed, `None` for nothing
+    /// to report. `LocalBackend` measures against the review base (what the
+    /// review view shows); the default is the preview's stat line, which
+    /// [`Self::session_full_diff`]'s default agrees with.
+    async fn session_diff_stat(&self, id: SessionId) -> BResult<Option<String>> {
+        let target = PreviewTarget::Session { id, lines: None };
+        let part = claude_commander_protocol::preview::PreviewPart::Stats;
+        Ok(self.preview_part(target, part).await?.diff_stat)
+    }
+
+    /// Session `id`'s unified diff, `None` when it has no worktree to diff.
+    /// `budget` lets an implementation stop composing once it has that many
+    /// bytes, saying so in [`ComposedDiff::untracked`]. `LocalBackend` composes
+    /// the review diff within the budget; the default is the preview's diff
+    /// text — read-only, where opening a remote review would also re-anchor
+    /// the session's comments — reported as whole, since that route carries no
+    /// coverage.
+    async fn session_full_diff(
+        &self,
+        id: SessionId,
+        _budget: Option<usize>,
+    ) -> BResult<Option<ComposedDiff>> {
+        let target = PreviewTarget::Session { id, lines: None };
+        let part = claude_commander_protocol::preview::PreviewPart::Diff;
+        let raw = self.preview_part(target, part).await?.diff_text;
+        Ok(Some(ComposedDiff {
+            raw,
+            degraded_to_head: false,
+            untracked: UntrackedCoverage::Complete,
+        }))
+    }
+
+    /// The last `lines` lines of session `id`'s agent pane, `None` when it has
+    /// none to capture.
+    async fn session_pane(&self, id: SessionId, lines: usize) -> BResult<Option<String>> {
+        let target = PreviewTarget::Session {
+            id,
+            lines: Some(lines),
+        };
+        let part = claude_commander_protocol::preview::PreviewPart::Pane;
+        Ok(self.preview_part(target, part).await?.pane)
+    }
+
     /// A project's git branches; `fetch` runs a best-effort `git fetch` first.
     async fn list_branches(&self, project: ProjectId, fetch: bool) -> BResult<Vec<BranchInfo>>;
 
@@ -664,6 +729,14 @@ pub trait CommanderBackend: Send + Sync {
     async fn toggle_keep_alive(&self, id: SessionId) -> BResult<bool>;
     /// Mark a batch of sessions unread (paired with [`Self::mark_read`]).
     async fn mark_unread(&self, ids: Vec<SessionId>) -> BResult<()>;
+
+    /// Type `message` into the session's agent and submit it, at once, whatever
+    /// the agent is doing (core's `CommanderService::send_message`). The text
+    /// must meet [`claude_commander_protocol::message::normalize_message`]'s
+    /// rules; a refused one is [`BackendError::InvalidRequest`], and a stopped
+    /// session has no pane to type into. No default: the message has to reach
+    /// the session's owning host, so every backend routes it there.
+    async fn send_message(&self, id: SessionId, message: String) -> BResult<()>;
 
     /// Upload a pasted image (PNG bytes) for a session and inject its file path
     /// into the agent pane. Only meaningful for backends whose
@@ -893,6 +966,41 @@ mod tests {
         assert_eq!(r.backend, LOCAL_BACKEND_ID);
         assert_eq!(r.id, id);
         assert_eq!(r, SessionRef::new(LOCAL_BACKEND_ID, id));
+    }
+
+    /// The answer-shaped reads' defaults (what a remote backend uses) ride the
+    /// preview route, so the summary and the full diff come from one source,
+    /// and the full diff is reported whole.
+    #[tokio::test]
+    async fn answer_read_defaults_use_the_preview() {
+        let mock = mock::MockBackend::new("remote", empty_snapshot());
+        let id = SessionId::new();
+        mock.set_preview(
+            id,
+            PreviewData {
+                pane: Some("$ ready".into()),
+                diff_text: "+added\n".into(),
+                diff_stat: Some("1 file(s), +1 -0 lines".into()),
+                stats: None,
+                shell: None,
+            },
+        );
+        assert_eq!(
+            mock.session_diff_stat(id).await.unwrap().as_deref(),
+            Some("1 file(s), +1 -0 lines")
+        );
+        let diff = mock.session_full_diff(id, Some(1)).await.unwrap().unwrap();
+        assert_eq!(diff.raw, "+added\n");
+        assert_eq!(diff.untracked, UntrackedCoverage::Complete);
+        assert_eq!(
+            mock.session_pane(id, 5).await.unwrap().as_deref(),
+            Some("$ ready")
+        );
+        assert_eq!(mock.previewed_sessions(), [id, id, id]);
+        assert!(matches!(
+            mock.session_pane(SessionId::new(), 5).await,
+            Err(BackendError::NotFound)
+        ));
     }
 
     #[test]

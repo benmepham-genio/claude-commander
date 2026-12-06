@@ -8,7 +8,8 @@
 //! [`ClientError::InvalidRequest`], `503` → [`ClientError::Unavailable`], other
 //! `5xx` → [`ClientError::Server`], and a JSON decode failure →
 //! [`ClientError::Protocol`]. A transport failure (no response — connection
-//! refused, timeout, DNS) is [`ClientError::Unavailable`]. These map 1:1 onto
+//! refused, DNS) is [`ClientError::Unavailable`], and one that ran out of time
+//! is [`ClientError::TimedOut`]. These map 1:1 onto
 //! core's `BackendError` categories in the thin `claude-commander-remote`
 //! adapter, so the TUI sees exactly the same shapes as before.
 //!
@@ -31,6 +32,13 @@ pub enum ClientError {
     #[error("backend unavailable: {reason}")]
     Unavailable { reason: String },
 
+    /// The request ran out of time. Unlike a refused connection it may have
+    /// reached the server and still be running there, so a caller relaying a
+    /// write answers "it may still have happened" rather than "it failed". It
+    /// reads as the unavailability it also is.
+    #[error("backend unavailable: connection timed out")]
+    TimedOut,
+
     /// Authentication was rejected. Deliberately carries no detail so a token can
     /// never appear in the message.
     #[error("authentication failed")]
@@ -39,6 +47,11 @@ pub enum ClientError {
     /// The requested resource (session, project, file in diff) does not exist.
     #[error("not found")]
     NotFound,
+
+    /// The server has no such route: it is older than the request (see
+    /// [`not_found_or_unsupported`]).
+    #[error("not supported by this server")]
+    Unsupported,
 
     /// The request was malformed or semantically invalid.
     #[error("invalid request: {0}")]
@@ -57,11 +70,13 @@ pub enum ClientError {
 pub type ClientResult<T> = Result<T, ClientError>;
 
 /// Map a transport-level reqwest error (the request never produced a response)
-/// onto a category. Connection refused / timeout / DNS failures mean the server
-/// is unreachable → [`ClientError::Unavailable`]; a stray decode error is a
-/// protocol violation.
+/// onto a category. Running out of time is [`ClientError::TimedOut`];
+/// connection refused / DNS failures mean the server is unreachable →
+/// [`ClientError::Unavailable`]; a stray decode error is a protocol violation.
 pub(crate) fn transport_error(err: reqwest::Error) -> ClientError {
-    if err.is_decode() {
+    if err.is_timeout() {
+        ClientError::TimedOut
+    } else if err.is_decode() {
         ClientError::Protocol(short_transport_reason(&err))
     } else {
         ClientError::Unavailable {
@@ -72,7 +87,9 @@ pub(crate) fn transport_error(err: reqwest::Error) -> ClientError {
 
 /// Map an error reading/decoding a response body onto a category.
 pub(crate) fn body_error(err: reqwest::Error) -> ClientError {
-    if err.is_decode() {
+    if err.is_timeout() {
+        ClientError::TimedOut
+    } else if err.is_decode() {
         ClientError::Protocol(short_transport_reason(&err))
     } else {
         ClientError::Unavailable {
@@ -86,9 +103,7 @@ pub(crate) fn body_error(err: reqwest::Error) -> ClientError {
 /// phrasing keeps toasts tidy and the reason deterministic for tests. The full
 /// error is logged at `debug` by the caller.
 fn short_transport_reason(err: &reqwest::Error) -> String {
-    if err.is_timeout() {
-        "connection timed out".to_string()
-    } else if err.is_connect() {
+    if err.is_connect() {
         "could not connect to server".to_string()
     } else if err.is_decode() {
         "malformed response from server".to_string()
@@ -145,6 +160,30 @@ pub(crate) async fn error_message(resp: Response) -> String {
             })
             .unwrap_or_else(fallback),
         Err(_) => fallback(),
+    }
+}
+
+/// The error for a 404 from a route an older server may lack:
+/// [`ClientError::NotFound`] when the body says a session (or project, or
+/// file) was missing — the error envelope's `kind` is `"session"` — else
+/// [`ClientError::Unsupported`], the route itself missing.
+///
+/// Every server answers a missing session in the envelope with
+/// `kind: "session"` (`ApiError::kind` maps every core `SessionError` there,
+/// already in v0.37's `server/src/error.rs`). An unknown route gets the
+/// `/api` fallback's `kind: "route"` from v0.38 (`router.rs`,
+/// `api_not_found`), and before that axum's bare 404 with no body, which has
+/// no `kind` at all.
+pub(crate) async fn not_found_or_unsupported(resp: Response) -> ClientError {
+    let kind = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|text| serde_json::from_str::<ApiErrorBody>(&text).ok())
+        .map(|body| body.error.kind);
+    match kind.as_deref() {
+        Some("session") => ClientError::NotFound,
+        _ => ClientError::Unsupported,
     }
 }
 
@@ -223,6 +262,8 @@ mod tests {
             ClientError::Unavailable {
                 reason: "server down".into(),
             },
+            ClientError::TimedOut,
+            ClientError::Unsupported,
             ClientError::Auth,
             ClientError::NotFound,
             ClientError::InvalidRequest("bad".into()),
