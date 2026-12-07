@@ -763,8 +763,6 @@ fn test_info_view_renders_stack_chain() {
         pr_merged: false,
         review_label: "PR",
         enriched_pr: None,
-        ai_summary: None,
-        summary_key_hint: None,
         stack_chain: &chain,
     };
     let view = InfoView::new(InfoContent::Session(data), &theme);
@@ -817,8 +815,6 @@ fn test_info_view_stack_section_renders_above_pr_section() {
         pr_merged: false,
         review_label: "PR",
         enriched_pr: None,
-        ai_summary: None,
-        summary_key_hint: None,
         stack_chain: &chain,
     };
     let view = InfoView::new(InfoContent::Session(data), &theme);
@@ -858,8 +854,6 @@ fn test_info_view_no_stack_section_for_unstacked() {
         pr_merged: false,
         review_label: "PR",
         enriched_pr: None,
-        ai_summary: None,
-        summary_key_hint: None,
         stack_chain: &[],
     };
     let view = InfoView::new(InfoContent::Session(data), &theme);
@@ -5917,40 +5911,6 @@ async fn cascade_resume_prefers_the_selections_backend_when_multiple_paused() {
     assert_eq!(paused_sid, local_sid);
 }
 
-#[tokio::test]
-async fn ai_summary_routes_to_owning_backend_not_local() {
-    // A remote-backed session's AI summary must query the backend that owns it
-    // (which serves branch-diff over the wire), not the local backend — where
-    // the session id doesn't exist and the query would fail with a local error.
-    let (remote_snap, remote_sid, _pid) = snapshot_with_one_session();
-    let mut app = build_app_with_mock_remotes(vec![("buildbox", remote_snap)]);
-    app.bootstrap_backend_views().await;
-    // Fill the remote view so `backend_of_session` finds the session there.
-    app.refresh_backend_view(BackendId(1)).await;
-    app.config.ai_summary_enabled = true;
-
-    app.spawn_ai_summary_if_needed(remote_sid);
-
-    // The spawned task queries the remote `MockBackend::branch_diff`, which
-    // returns `Unavailable { reason: "unimplemented in mock" }` — a signature
-    // only the mock produces. Had the fetch gone to the local backend, the error
-    // would be a local one (the session isn't in the local store).
-    let ev = app.event_loop.next().await.expect("summary event");
-    match ev {
-        AppEvent::StateUpdate(StateUpdate::AiSummaryReady {
-            session_id, result, ..
-        }) => {
-            assert_eq!(session_id, remote_sid);
-            let err = result.expect_err("mock branch_diff errs, so no summary text");
-            assert!(
-                err.contains("unimplemented in mock"),
-                "summary must query the remote backend, got: {err}"
-            );
-        }
-        other => panic!("expected AiSummaryReady, got {other:?}"),
-    }
-}
-
 #[test]
 fn open_in_editor_hidden_for_remote_backed_selection() {
     // A session on a backend that can't drive the operator's local editor must
@@ -8177,18 +8137,6 @@ async fn jump_to_session_number_moves_board_cursor_to_that_session() {
 }
 
 #[test]
-fn test_is_command_available_generate_summary_requires_info_modal() {
-    // GenerateSummary is only available while the Info modal is open — that's
-    // where the summary and its `g` hotkey are displayed.
-    let mut s = ui_state_with(Some(SessionId::new()), None);
-    // Closed modal → hidden, even with a session selected.
-    assert!(!s.is_command_available(BindableAction::GenerateSummary));
-    // Info modal open → available.
-    s.modal = Modal::Info { scroll: 0 };
-    assert!(s.is_command_available(BindableAction::GenerateSummary));
-}
-
-#[test]
 fn render_consumes_force_clear_flag() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -8919,7 +8867,7 @@ fn test_gather_command_entries_excludes_navigation() {
 
 #[test]
 fn test_gather_command_entries_hides_context_unavailable() {
-    // nothing selected → session-scoped and GenerateSummary all hidden
+    // nothing selected → session-scoped actions all hidden
     let s = ui_state_with(None, None);
     let kb = KeyBindings::default();
     let entries = s.gather_command_entries(&kb, "");
@@ -8931,7 +8879,6 @@ fn test_gather_command_entries_hides_context_unavailable() {
         BindableAction::RestartSession,
         BindableAction::OpenInEditor,
         BindableAction::OpenPullRequest,
-        BindableAction::GenerateSummary,
         BindableAction::RemoveProject,
     ] {
         assert!(
@@ -8943,14 +8890,13 @@ fn test_gather_command_entries_hides_context_unavailable() {
 
 #[test]
 fn test_gather_command_entries_query_filters_by_label() {
-    let mut s = ui_state_with(Some(SessionId::new()), None);
-    // GenerateSummary is only available while the Info modal is open.
-    s.modal = Modal::Info { scroll: 0 };
+    let s = ui_state_with(Some(SessionId::new()), None);
     let kb = KeyBindings::default();
-    // "summary" matches only GenerateSummary (description "Generate AI summary")
-    let entries = s.gather_command_entries(&kb, "summary");
+    // "keep-alive" matches only ToggleKeepAlive
+    // (description "Toggle keep-alive (never auto-hibernate)")
+    let entries = s.gather_command_entries(&kb, "keep-alive");
     let actions: Vec<BindableAction> = entries.iter().map(|e| e.action).collect();
-    assert_eq!(actions, vec![BindableAction::GenerateSummary]);
+    assert_eq!(actions, vec![BindableAction::ToggleKeepAlive]);
 }
 
 #[tokio::test]
@@ -9827,42 +9773,6 @@ async fn info_tab_renders_project_detail_when_a_project_is_selected() {
     assert!(
         text.contains("/tmp/rp"),
         "the project's repo path must render"
-    );
-}
-
-#[tokio::test]
-async fn generate_summary_is_offered_from_the_info_tab_as_well_as_the_modal() {
-    let (snap, sid, _pid) = snapshot_with_one_session();
-    let mut app = make_test_app();
-    app.ui_state.view_mode = ViewMode::ProjectGrouped;
-    app.backend_mut_for_test(BackendId(0)).view.snapshot = snap;
-    app.ui_state.selected_session_id = Some(SessionRef::local(sid));
-
-    // On a capture tab the summary has nowhere to show, so it stays hidden.
-    app.ui_state.right_pane_view = RightPaneView::Preview;
-    assert!(
-        !app.ui_state
-            .is_command_available(BindableAction::GenerateSummary)
-    );
-
-    // The Info tab displays it, so `g` becomes available without opening the
-    // modal — the tab is now a first-class Info surface.
-    app.ui_state.right_pane_view = RightPaneView::Info;
-    assert!(
-        app.ui_state
-            .is_command_available(BindableAction::GenerateSummary)
-    );
-
-    // The board has no right pane, so only the modal can offer it there.
-    app.ui_state.view_mode = ViewMode::Board;
-    assert!(
-        !app.ui_state
-            .is_command_available(BindableAction::GenerateSummary)
-    );
-    app.ui_state.modal = Modal::Info { scroll: 0 };
-    assert!(
-        app.ui_state
-            .is_command_available(BindableAction::GenerateSummary)
     );
 }
 

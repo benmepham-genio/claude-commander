@@ -268,26 +268,6 @@ impl App {
                     debug!("Discarding stale EnrichedPrReady for {}", session_id);
                 }
             }
-            StateUpdate::AiSummaryReady {
-                session_id,
-                result,
-                diff_hash: hash,
-            } => match result {
-                Ok(text) => {
-                    self.ui_state.ai_summaries.insert(
-                        session_id,
-                        AiSummary::Ready {
-                            text,
-                            diff_hash: hash,
-                        },
-                    );
-                }
-                Err(msg) => {
-                    self.ui_state
-                        .ai_summaries
-                        .insert(session_id, AiSummary::Error(msg));
-                }
-            },
             StateUpdate::SessionCreated {
                 session_id,
                 backend_id,

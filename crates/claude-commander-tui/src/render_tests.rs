@@ -461,7 +461,7 @@ fn test_info_view_empty() {
 #[test]
 fn test_info_view_session_with_pr() {
     use crate::widgets::{InfoContent, InfoSessionData, InfoView};
-    use claude_commander_core::git::{AiSummary, ChecksStatus, EnrichedPrInfo, PrLabel, PrState};
+    use claude_commander_core::git::{ChecksStatus, EnrichedPrInfo, PrLabel, PrState};
 
     let backend = TestBackend::new(70, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -511,11 +511,6 @@ fn test_info_view_session_with_pr() {
                 pr_merged: false,
                 review_label: "PR",
                 enriched_pr: Some(&pr),
-                ai_summary: Some(&AiSummary::Ready {
-                    text: "Adds OAuth2 authentication.".into(),
-                    diff_hash: 123,
-                }),
-                summary_key_hint: Some("g".into()),
                 stack_chain: &[],
             };
             let (block, inner) = info_modal_frame(&theme, "demo", frame);
@@ -531,7 +526,7 @@ fn test_info_view_session_with_pr() {
 #[test]
 fn test_info_view_long_text_wraps() {
     use crate::widgets::{InfoContent, InfoSessionData, InfoView};
-    use claude_commander_core::git::{AiSummary, ChecksStatus, EnrichedPrInfo, PrState};
+    use claude_commander_core::git::{ChecksStatus, EnrichedPrInfo, PrState};
 
     let backend = TestBackend::new(50, 30);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -572,11 +567,6 @@ fn test_info_view_long_text_wraps() {
                 pr_merged: false,
                 review_label: "PR",
                 enriched_pr: Some(&pr),
-                ai_summary: Some(&AiSummary::Ready {
-                    text: "This summary is intentionally long to verify that the info pane correctly wraps text at the pane boundary instead of clipping it.".into(),
-                    diff_hash: 1,
-                }),
-                summary_key_hint: Some("g".into()),
                 stack_chain: &[],
             };
             let (block, inner) = info_modal_frame(&theme, "demo", frame);
@@ -590,7 +580,7 @@ fn test_info_view_long_text_wraps() {
 }
 
 #[test]
-fn test_info_view_summary_placeholder() {
+fn test_info_view_session_without_pr() {
     use crate::widgets::{InfoContent, InfoSessionData, InfoView};
 
     let backend = TestBackend::new(60, 18);
@@ -613,8 +603,6 @@ fn test_info_view_summary_placeholder() {
                 pr_merged: false,
                 review_label: "PR",
                 enriched_pr: None,
-                ai_summary: None,
-                summary_key_hint: Some("g".into()),
                 stack_chain: &[],
             };
             let (block, inner) = info_modal_frame(&theme, "demo", frame);
@@ -1233,8 +1221,6 @@ fn test_preview_to_info_view_switch_no_clear() {
                 pr_merged: false,
                 review_label: "PR",
                 enriched_pr: None,
-                ai_summary: None,
-                summary_key_hint: Some("g".into()),
                 stack_chain: &[],
             };
             // `InfoView` lost its `.block()` builder in #260 — the right pane

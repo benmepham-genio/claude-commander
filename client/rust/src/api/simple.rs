@@ -116,13 +116,6 @@ pub fn project_preview(handle: String, id: String) -> Result<PreviewDataDto> {
     Ok(call(client.project_preview(pid))?.into())
 }
 
-/// The raw unified diff (base → working tree) for a session's branch.
-pub fn branch_diff(handle: String, id: String) -> Result<String> {
-    let client = with_client(&handle)?;
-    let sid = parse_session_id(&id)?;
-    call(client.branch_diff(sid))
-}
-
 /// Branches for a project's base-branch picker. `fetch` runs a `git fetch` first.
 pub fn list_branches(handle: String, project_id: String, fetch: bool) -> Result<Vec<BranchInfo>> {
     let client = with_client(&handle)?;

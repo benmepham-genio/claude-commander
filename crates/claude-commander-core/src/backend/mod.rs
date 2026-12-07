@@ -607,10 +607,6 @@ pub trait CommanderBackend: Send + Sync {
         self.preview(target).await
     }
 
-    /// The full branch diff (committed vs origin/main plus uncommitted changes)
-    /// used for the AI summary.
-    async fn branch_diff(&self, id: SessionId) -> BResult<String>;
-
     // -- Answer-shaped reads (the MCP tools) --
     //
     // Narrow reads for a caller that answers one question about a session

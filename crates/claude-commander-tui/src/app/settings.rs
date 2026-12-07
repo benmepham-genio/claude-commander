@@ -214,17 +214,6 @@ impl App {
                         c.session_number_debounce_ms.to_string(),
                         GeneralKey::SessionNumberDebounceMs,
                     ),
-                    SettingsRow::header("AI Summaries"),
-                    SettingsRow::toggle(
-                        "AI Summary Enabled",
-                        c.ai_summary_enabled,
-                        ToggleKey::AiSummaryEnabled,
-                    ),
-                    SettingsRow::text(
-                        "AI Summary Model",
-                        c.ai_summary_model.clone(),
-                        GeneralKey::AiSummaryModel,
-                    ),
                     SettingsRow::header("Commander"),
                     SettingsRow::toggle(
                         "Commander Enabled",
@@ -1537,9 +1526,6 @@ impl App {
                         self.config.dim_unfocused_opacity = v.clamp(0.0, 1.0);
                     }
                 }
-                GeneralKey::AiSummaryModel => {
-                    self.config.ai_summary_model = value.to_string();
-                }
                 GeneralKey::CommanderProgram => {
                     self.config.commander_program = non_blank(value).map(str::to_string);
                 }
@@ -1882,7 +1868,6 @@ impl App {
             ToggleKey::RoundedBorders => self.config.rounded_borders = value,
             ToggleKey::DimUnfocusedPreview => self.config.dim_unfocused_preview = value,
             ToggleKey::PrecomputeReviewCaches => self.config.precompute_review_caches = value,
-            ToggleKey::AiSummaryEnabled => self.config.ai_summary_enabled = value,
             ToggleKey::CommanderEnabled => self.config.commander_enabled = value,
             ToggleKey::ConversationEnabled => self.config.conversation.enabled = value,
             ToggleKey::SttEnabled => self.config.stt.enabled = value,

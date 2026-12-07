@@ -16,7 +16,7 @@ use ratatui::{
 
 use crate::app::StackChainEntry;
 use crate::theme::Theme;
-use claude_commander_core::git::{AiSummary, ChecksStatus, DiffInfo, EnrichedPrInfo, PrState};
+use claude_commander_core::git::{ChecksStatus, DiffInfo, EnrichedPrInfo, PrState};
 use claude_commander_core::session::SessionStatus;
 
 /// Data required to render the Info modal for a session.
@@ -34,9 +34,6 @@ pub struct InfoSessionData<'a> {
     /// Short provider-specific review noun ("PR" or "MR").
     pub review_label: &'static str,
     pub enriched_pr: Option<&'a EnrichedPrInfo>,
-    pub ai_summary: Option<&'a AiSummary>,
-    /// Display string for the generate-summary hotkey (e.g. "g"). None = AI disabled.
-    pub summary_key_hint: Option<String>,
     /// Pre-computed stack chain (empty if session is not stacked).
     pub stack_chain: &'a [StackChainEntry],
 }
@@ -192,28 +189,6 @@ impl<'a> InfoView<'a> {
         // PR section
         self.build_pr_lines(data, &mut lines);
 
-        // AI summary section (only when AI is enabled, i.e. key hint is present)
-        if let Some(ref key_hint) = data.summary_key_hint {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                " ─────────────────────────────────",
-                self.secondary_style(),
-            )));
-            if let Some(summary) = data.ai_summary {
-                self.build_summary_lines(summary, &mut lines);
-            } else {
-                // No summary generated yet — show placeholder with hotkey hint
-                lines.push(Line::from(""));
-                lines.push(Line::from(vec![
-                    Span::styled(" Summary: ", label),
-                    Span::styled(
-                        format!("Press {key_hint} to generate"),
-                        Style::default().fg(self.theme.text_accent),
-                    ),
-                ]));
-            }
-        }
-
         lines
     }
 
@@ -347,37 +322,6 @@ impl<'a> InfoView<'a> {
         }
     }
 
-    fn build_summary_lines(&self, summary: &AiSummary, lines: &mut Vec<Line<'static>>) {
-        let label = self.label_style();
-
-        match summary {
-            AiSummary::Loading => {
-                lines.push(Line::from(""));
-                lines.push(Line::from(vec![
-                    Span::styled(" Summary: ", label),
-                    Span::styled("Generating...", self.secondary_style()),
-                ]));
-            }
-            AiSummary::Ready { text, .. } => {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(" Summary:", label)));
-                for text_line in text.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!(" {text_line}"),
-                        self.secondary_style(),
-                    )));
-                }
-            }
-            AiSummary::Error(msg) => {
-                lines.push(Line::from(""));
-                lines.push(Line::from(vec![
-                    Span::styled(" Summary: ", label),
-                    Span::styled(msg.clone(), self.secondary_style()),
-                ]));
-            }
-        }
-    }
-
     fn build_project_lines(&self, data: &InfoProjectData) -> Vec<Line<'static>> {
         let label = self.label_style();
         let value = self.value_style();
@@ -507,8 +451,6 @@ mod tests {
             pr_merged: false,
             review_label: "PR",
             enriched_pr: None,
-            ai_summary: None,
-            summary_key_hint: Some("g".into()),
             stack_chain: &[],
         };
         let view = InfoView::new(InfoContent::Session(data), &theme);
@@ -546,79 +488,11 @@ mod tests {
             pr_merged: false,
             review_label: "PR",
             enriched_pr: Some(&pr),
-            ai_summary: Some(&AiSummary::Ready {
-                text: "This adds authentication.".to_string(),
-                diff_hash: 123,
-            }),
-            summary_key_hint: Some("g".into()),
             stack_chain: &[],
         };
         let view = InfoView::new(InfoContent::Session(data), &theme);
         let lines = view.build_lines();
         assert!(lines.len() > 15);
-    }
-
-    #[test]
-    fn test_info_view_ai_summary_loading() {
-        let theme = test_theme();
-        let diff = empty_diff();
-        let data = InfoSessionData {
-            title: "test".into(),
-            branch: "test".into(),
-            created_at: "now".into(),
-            status: SessionStatus::Running,
-            program: "claude".into(),
-            worktree_path: "/tmp".into(),
-            diff_info: &diff,
-            pr_number: None,
-            pr_url: None,
-            pr_merged: false,
-            review_label: "PR",
-            enriched_pr: None,
-            ai_summary: Some(&AiSummary::Loading),
-            summary_key_hint: Some("g".into()),
-            stack_chain: &[],
-        };
-        let view = InfoView::new(InfoContent::Session(data), &theme);
-        let lines = view.build_lines();
-        let text: String = lines
-            .iter()
-            .map(|l| l.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("Generating..."));
-    }
-
-    #[test]
-    fn test_info_view_ai_summary_error() {
-        let theme = test_theme();
-        let diff = empty_diff();
-        let summary = AiSummary::Error("timed out".to_string());
-        let data = InfoSessionData {
-            title: "test".into(),
-            branch: "test".into(),
-            created_at: "now".into(),
-            status: SessionStatus::Running,
-            program: "claude".into(),
-            worktree_path: "/tmp".into(),
-            diff_info: &diff,
-            pr_number: None,
-            pr_url: None,
-            pr_merged: false,
-            review_label: "PR",
-            enriched_pr: None,
-            ai_summary: Some(&summary),
-            summary_key_hint: Some("g".into()),
-            stack_chain: &[],
-        };
-        let view = InfoView::new(InfoContent::Session(data), &theme);
-        let lines = view.build_lines();
-        let text: String = lines
-            .iter()
-            .map(|l| l.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("timed out"));
     }
 
     #[test]
@@ -669,8 +543,6 @@ mod tests {
             pr_merged: true,
             review_label: "PR",
             enriched_pr: None,
-            ai_summary: None,
-            summary_key_hint: Some("g".into()),
             stack_chain: &[],
         };
         let view = InfoView::new(InfoContent::Session(data), &theme);

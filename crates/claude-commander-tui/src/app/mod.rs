@@ -57,9 +57,7 @@ use claude_commander_core::config::ViewMode;
 use claude_commander_core::config::{
     BindableAction, Config, ConfigStore, RemoteServerConfig, StateStore,
 };
-use claude_commander_core::git::{
-    AiSummary, BlockReason, DiffInfo, EnrichedPrInfo, diff_hash, fetch_branch_summary,
-};
+use claude_commander_core::git::{BlockReason, DiffInfo, EnrichedPrInfo};
 use claude_commander_core::session::{
     AgentState, Board, BoardPos, ProjectId, SessionId, SessionListItem, SessionStatus,
 };
@@ -281,7 +279,7 @@ pub enum RightPaneView {
     /// Live capture of the session's agent pane.
     #[default]
     Preview,
-    /// Session metadata, diffstat, PR details and AI summary.
+    /// Session metadata, diffstat and PR details.
     Info,
     /// Live capture of the session's (or project's) shell pane.
     Shell,
@@ -540,7 +538,7 @@ pub enum Modal {
         input: Input,
         scroll: u16,
     },
-    /// Session Info overlay (metadata, diffstat, PR details, AI summary) for the
+    /// Session Info overlay (metadata, diffstat, PR details) for the
     /// selected session. `scroll` is the first visible line of the composed
     /// `InfoView` content, clamped against its height each frame (like `Help`).
     Info {
@@ -1744,8 +1742,6 @@ pub struct AppUiState {
     /// surface left open would respawn `gh` every few seconds forever. Cleared
     /// by an explicit PR-status refresh, which is the retry path.
     pub enriched_pr_unavailable: Option<SessionId>,
-    /// Cached AI summaries keyed by session ID
-    pub ai_summaries: std::collections::HashMap<SessionId, AiSummary>,
     /// Current modal
     pub modal: Modal,
     /// Column-major session numbering (session id → 1-based number) for the
@@ -1995,7 +1991,6 @@ impl Default for AppUiState {
             active_workspace: None,
             enriched_pr: None,
             enriched_pr_unavailable: None,
-            ai_summaries: std::collections::HashMap::new(),
             modal: Modal::None,
             session_numbers: HashMap::new(),
             has_mixed_programs: false,
@@ -2133,12 +2128,6 @@ impl AppUiState {
             BindableAction::CascadeResume | BindableAction::CascadeAbandon => self.cascade_paused,
             // Removing a project is only meaningful from a project row (no session selected)
             BindableAction::RemoveProject => has_project && !has_session,
-            // GenerateSummary is only meaningful while an Info surface is
-            // showing — the modal or the right pane's Info tab — since that is
-            // where the summary (and its `g` hotkey) is displayed.
-            BindableAction::GenerateSummary => {
-                has_session && (matches!(self.modal, Modal::Info { .. }) || self.is_info_tab())
-            }
             // Creating a session or checking out a branch issues a request to the
             // selected project's backend (create-options / branch list). A
             // degraded/connecting remote can't service those and the awaits would

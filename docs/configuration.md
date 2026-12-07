@@ -289,12 +289,6 @@ state_sync_interval_ms = 2000
 # Log file path (if set, logs to file; use with --debug)
 # log_file = "/tmp/claude-commander.log"
 
-# Enable AI-generated branch summaries in the Info modal (default: true)
-# ai_summary_enabled = true
-
-# Claude model used for AI summaries (default: Haiku for cost efficiency)
-# ai_summary_model = "claude-haiku-4-5-20251001"
-
 # Persistent "commander" session — a project-less Claude session (opened with
 # `C` or `claude-commander commander`) that coordinates other sessions via the
 # CLI. Disabled by default; enabling it is restart-required (the open path and

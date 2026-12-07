@@ -244,17 +244,17 @@ mod tests {
 
     #[test]
     fn segment_append_when_char_absent() {
-        // 'g' is not present in "summary".
+        // ',' is not present in "settings".
         let kb = bound(
-            BindableAction::GenerateSummary,
-            KeyCode::Char('g'),
+            BindableAction::ShowSettings,
+            KeyCode::Char(','),
             KeyModifiers::NONE,
         );
         assert_eq!(
-            segment_label("summary", &kb, BindableAction::GenerateSummary),
+            segment_label("settings", &kb, BindableAction::ShowSettings),
             HotkeyLabel::Append {
-                label: "summary".to_string(),
-                key: "g".to_string(),
+                label: "settings".to_string(),
+                key: ",".to_string(),
             }
         );
     }

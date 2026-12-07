@@ -58,7 +58,7 @@ use crate::spec::{RemoteServerSpec, SecretString};
 /// at t≈0s, 1s, 3s, 7s, 15s. A *refused* connection still fails instantly; this
 /// budget only bounds the no-answer case.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Overall per-request ceiling (a slow branch-diff still fits comfortably).
+/// Overall per-request ceiling.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const _: () = assert!(REQUEST_TIMEOUT.as_secs() > claude_commander_protocol::CHANGE_WAIT_SECS);
 /// Tighter per-request bound for interactive review reads/writes (list/create/
@@ -307,12 +307,6 @@ impl RemoteClient {
         }
         let response = self.check(response).await?;
         Ok(Some(decode_json(response).await?))
-    }
-
-    async fn get_text(&self, url: Url) -> ClientResult<String> {
-        let response = self.send(self.client.get(url)).await?;
-        let response = self.check(response).await?;
-        response.text().await.map_err(error::body_error)
     }
 
     async fn get_bytes(&self, url: Url) -> ClientResult<Vec<u8>> {
@@ -587,10 +581,6 @@ impl RemoteClient {
     /// Preview payload for a project (`GET /api/projects/{id}/preview`).
     pub async fn project_preview(&self, id: ProjectId) -> ClientResult<PreviewData> {
         self.get_json(self.project_url(id, &["preview"])).await
-    }
-
-    pub async fn branch_diff(&self, id: SessionId) -> ClientResult<String> {
-        self.get_text(self.session_url(id, &["branch-diff"])).await
     }
 
     pub async fn list_branches(

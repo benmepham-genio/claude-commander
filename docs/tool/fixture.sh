@@ -76,7 +76,6 @@ fetch_before_create = false
 project_pull_enabled = false
 pr_check_interval_secs = 86400
 hibernate_enabled = false
-ai_summary_enabled = false
 
 [telemetry]
 enabled = false

@@ -33,10 +33,10 @@ use crate::config::{AppState, Config, ConfigStore, ProgramEntry, StateStore};
 use crate::error::{ConfigError, GitError, Result, SessionError};
 use crate::git::{
     CloneJobs, CloneOutcome, ComposedDiff, GitBackend, ParsedDiff, PrCheckResult,
-    clone_source_rejected, compose_review_diff, compose_review_diff_within, compute_branch_diff,
-    diff_stat_summary, effective_pr_state, enrich_binary_sizes, is_gh_available, list_repos,
-    list_worktrees_at, parse_unified_diff, prefer_remote_branch, read_base_blob,
-    read_worktree_file, ref_exists_cli, run_clone,
+    clone_source_rejected, compose_review_diff, compose_review_diff_within, diff_stat_summary,
+    effective_pr_state, enrich_binary_sizes, is_gh_available, list_repos, list_worktrees_at,
+    parse_unified_diff, prefer_remote_branch, read_base_blob, read_worktree_file, ref_exists_cli,
+    run_clone,
 };
 use crate::reviewed::{FileSelection, ReviewedStore, SetReviewedOutcome};
 use crate::session::workspace;
@@ -2642,23 +2642,6 @@ impl CommanderService {
             stats: diff.as_ref().map(|d| diff_stat_from_info(d)),
             shell,
         })
-    }
-
-    /// The full branch diff (committed vs `origin/<main>` plus uncommitted
-    /// working changes) used for the AI summary. Wraps
-    /// [`crate::git::compute_branch_diff`].
-    pub async fn branch_diff(&self, session_id: &SessionId) -> Result<String> {
-        let (worktree_path, main_branch) = {
-            let state = self.store.read().await;
-            let s = state
-                .get_session(session_id)
-                .ok_or(SessionError::NotFound(*session_id))?;
-            let project = state
-                .get_project(&s.project_id)
-                .ok_or_else(|| SessionError::ProjectNotFound(s.project_id.to_string()))?;
-            (s.worktree_path.clone(), project.main_branch.clone())
-        };
-        Ok(compute_branch_diff(&worktree_path, &main_branch).await)
     }
 
     /// Rename a session's title. Rejects an empty (whitespace-only) title.

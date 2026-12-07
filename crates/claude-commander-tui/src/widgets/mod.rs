@@ -2,7 +2,7 @@
 //!
 //! Custom ratatui widgets for the application:
 //! - `board` - Kanban board navigation state, layout geometry, and widget
-//! - `InfoView` - Session info, PR details, AI summary (Info modal)
+//! - `InfoView` - Session info and PR details (Info modal)
 //! - `Preview` - scrollable ANSI pane capture for the list views' right pane
 //! - `tree_list` - session-list widget for the list views
 //! - `status_glyph` / `pr_colors` - row-rendering helpers shared by both

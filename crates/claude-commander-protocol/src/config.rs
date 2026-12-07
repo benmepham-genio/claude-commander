@@ -79,8 +79,6 @@ pub struct ConfigPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_number_debounce_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ai_summary_enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub rounded_borders: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precompute_review_caches: Option<bool>,
@@ -147,6 +145,8 @@ mod tests {
             r#"{"worktrees_dir":"/x"}"#,
             r#"{"programs":[]}"#,
             r#"{"stt":{"api_key":"k"}}"#,
+            // Removed with the AI-summary feature.
+            r#"{"ai_summary_enabled":true}"#,
         ] {
             assert!(
                 serde_json::from_str::<ConfigPatch>(body).is_err(),

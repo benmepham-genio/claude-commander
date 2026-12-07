@@ -576,17 +576,6 @@ impl App {
         };
         let session_id = sref.id;
 
-        // Compute display string for the generate-summary hotkey (None = AI off)
-        let summary_key_hint = if self.config.ai_summary_enabled {
-            self.config
-                .keybindings
-                .keys_for(BindableAction::GenerateSummary)
-                .first()
-                .map(|k| k.to_string())
-        } else {
-            None
-        };
-
         // Read session fields from the owning backend's snapshot (always
         // populated), not the board — the board is only built in board view.
         let Some(session) = self.session(sref) else {
@@ -620,12 +609,6 @@ impl App {
             "PR"
         };
 
-        let ai_summary = if self.config.ai_summary_enabled {
-            self.ui_state.ai_summaries.get(&session_id)
-        } else {
-            None
-        };
-
         InfoContent::Session(InfoSessionData {
             title,
             branch,
@@ -639,8 +622,6 @@ impl App {
             pr_merged,
             review_label,
             enriched_pr,
-            ai_summary,
-            summary_key_hint,
             stack_chain: &self.ui_state.stack_chain,
         })
     }

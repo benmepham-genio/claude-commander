@@ -74,8 +74,6 @@ abstract class CommanderApi {
     required String id,
   });
 
-  Future<String> branchDiff({required String handle, required String id});
-
   Future<List<BranchInfo>> listBranches({
     required String handle,
     required String projectId,
@@ -500,10 +498,6 @@ class RustCommanderApi implements CommanderApi {
     required String handle,
     required String id,
   }) => simple.projectPreview(handle: handle, id: id);
-
-  @override
-  Future<String> branchDiff({required String handle, required String id}) =>
-      simple.branchDiff(handle: handle, id: id);
 
   @override
   Future<List<BranchInfo>> listBranches({

@@ -71,7 +71,6 @@ pub enum BindableAction {
     ScrollDown,
     PageUp,
     PageDown,
-    GenerateSummary,
     ScanDirectory,
     MoveToSection,
     ToggleViewMode,
@@ -157,7 +156,6 @@ impl BindableAction {
         Self::GrowLeftPane,
         // Review & AI
         Self::OpenReviewDiff,
-        Self::GenerateSummary,
         Self::OpenCommander,
         Self::ToggleConversationOverlay,
         Self::ToggleVoiceInput,
@@ -225,7 +223,6 @@ impl BindableAction {
             Self::ScrollDown => "scroll_down",
             Self::PageUp => "page_up",
             Self::PageDown => "page_down",
-            Self::GenerateSummary => "generate_summary",
             Self::ScanDirectory => "scan_directory",
             Self::MoveToSection => "move_to_section",
             Self::ToggleViewMode => "toggle_view_mode",
@@ -296,7 +293,6 @@ impl BindableAction {
             Self::ScrollDown => "Scroll down",
             Self::PageUp => "First card in column / page up in modals",
             Self::PageDown => "Last card in column / page down in modals",
-            Self::GenerateSummary => "Generate AI summary",
             Self::ScanDirectory => "Scan directory for repos",
             Self::MoveToSection => "Move session to section…",
             Self::ToggleViewMode => "Cycle view: project / sections / stacks / board",
@@ -373,7 +369,6 @@ impl BindableAction {
             Self::ScrollDown => "scroll down",
             Self::PageUp => "first card",
             Self::PageDown => "last card",
-            Self::GenerateSummary => "summary",
             Self::ScanDirectory => "scan",
             Self::MoveToSection => "move",
             Self::ToggleViewMode => "view",
@@ -449,7 +444,6 @@ impl BindableAction {
             | Self::ShrinkLeftPane
             | Self::GrowLeftPane => "Right Pane",
             Self::OpenReviewDiff
-            | Self::GenerateSummary
             | Self::OpenCommander
             | Self::ToggleConversationOverlay
             | Self::ToggleVoiceInput
@@ -515,7 +509,6 @@ impl FromStr for BindableAction {
             "scroll_down" => Ok(Self::ScrollDown),
             "page_up" => Ok(Self::PageUp),
             "page_down" => Ok(Self::PageDown),
-            "generate_summary" => Ok(Self::GenerateSummary),
             "scan_directory" => Ok(Self::ScanDirectory),
             "move_to_section" => Ok(Self::MoveToSection),
             "toggle_view_mode" => Ok(Self::ToggleViewMode),
@@ -979,12 +972,6 @@ impl Default for KeyBindings {
         bindings.insert(
             BindableAction::ScanDirectory,
             vec![kb(KeyCode::Char('S'), shift)],
-        );
-
-        // Info Pane
-        bindings.insert(
-            BindableAction::GenerateSummary,
-            vec![kb(KeyCode::Char('g'), none)],
         );
 
         // Other
@@ -1746,6 +1733,23 @@ mod tests {
         // Recognised override still applied
         let w = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
         assert_eq!(kb.resolve(&w), Some(BindableAction::NavigateUp));
+    }
+
+    #[test]
+    fn removed_generate_summary_binding_is_skipped() {
+        // The AI-summary feature (and its `generate_summary` action) was
+        // removed. A config that still binds it must load, keep its other
+        // overrides, and leave `g` unbound rather than error.
+        let toml = r#"
+            generate_summary = "g"
+            navigate_up = "y"
+        "#;
+        let kb: KeyBindings = toml::from_str(toml).unwrap();
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(kb.resolve(&y), Some(BindableAction::NavigateUp));
+        let g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
+        assert_eq!(kb.resolve(&g), None);
+        assert!(BindableAction::from_str("generate_summary").is_err());
     }
 
     // -- BindableAction --

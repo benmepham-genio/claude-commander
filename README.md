@@ -84,7 +84,7 @@ In the TUI:
 - `?` — show help, `,` — open settings, `q` — quit
 
 See the full [keyboard shortcuts](#keyboard-shortcuts) below, and the
-[Usage guide](docs/usage.md) for CLI commands, PR stacks, and AI summaries. To ask
+[Usage guide](docs/usage.md) for CLI commands and PR stacks. To ask
 Claude about your sessions (including by voice), or let it act on them, see
 [MCP](docs/mcp.md).
 
@@ -252,7 +252,7 @@ The status bar surfaces the most useful actions as clickable buttons, with the h
 | `w` | Next [workspace](#workspaces) (wraps around; with only one workspace it says so and does nothing) |
 | `W` | Workspace picker — switch workspace, or type a new name to create one |
 | palette only | Previous workspace, New workspace…, and Move project to workspace… (moves the selected project; unbound by default) |
-| `i` | Show session info in a modal — metadata, diffstat, PR details, stack chain, `g` for AI summary. Same content as the right pane's Info tab, and the only way to reach it from the board |
+| `i` | Show session info in a modal — metadata, diffstat, PR details, stack chain. Same content as the right pane's Info tab, and the only way to reach it from the board |
 | `n` | New worktree session |
 | `Shift+E` | Edit selected session (name, program, section, stack base, keep alive) |
 | `t` | New session stacked on top of the selected session's stack |
@@ -276,7 +276,6 @@ The status bar surfaces the most useful actions as clickable buttons, with the h
 | palette only | Rename session (UI title only; underlying worktree, branch, and tmux session are unchanged) |
 | palette only | Change program (agent) — pick a different program (e.g. `claude`, `codex`, `opencode`, `omp`, `muse-code`) for the selected session and relaunch it with a fresh conversation |
 | palette only | Set session base (restack) — re-point the selected session at a different stack parent, or unstack it onto the project's main branch |
-| `g` | Generate AI summary (available while an Info surface is showing — the modal or the right pane's Info tab) |
 | `Tab` / `Shift-Tab` | Cycle the right pane forward / back through Preview, Info and Shell (list views only; the board is full-screen). A project row has no agent pane, so it cycles Shell ↔ Info |
 | `<` / `>` | Narrow / widen the session list, moving the divider between it and the right pane (list views only) |
 | `,` | Open settings |
@@ -405,7 +404,7 @@ The **Edit session** dialog lets you change the name, configured program, sectio
 
 ## Documentation
 
-- **[Usage guide](docs/usage.md)** — CLI commands, the board, PR stacks (cascade merge / push stack), and AI summaries
+- **[Usage guide](docs/usage.md)** — CLI commands, the board, and PR stacks (cascade merge / push stack)
 - **[Configuration](docs/configuration.md)** — all config options, theme presets (including `appearance = "light"` for light terminals), session-list sections (with optional advisory WIP limits), and data-storage paths
 - **[Contributing](CONTRIBUTING.md)** — releasing, the local dev loop, and architecture overview
 - **[Flutter client](client/README.md)** — cross-platform GUI client (Linux desktop + Android) for `claude-commander-server`

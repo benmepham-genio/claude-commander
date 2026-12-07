@@ -81,10 +81,6 @@ Future<PreviewDataDto> projectPreview({
   required String id,
 }) => RustLib.instance.api.crateApiSimpleProjectPreview(handle: handle, id: id);
 
-/// The raw unified diff (base → working tree) for a session's branch.
-Future<String> branchDiff({required String handle, required String id}) =>
-    RustLib.instance.api.crateApiSimpleBranchDiff(handle: handle, id: id);
-
 /// Branches for a project's base-branch picker. `fetch` runs a `git fetch` first.
 Future<List<BranchInfo>> listBranches({
   required String handle,

@@ -136,7 +136,6 @@ pub fn build_router(state: AppState) -> Router {
             delete(sessions::delete).patch(sessions::patch),
         )
         .route("/sessions/{id}/preview", get(sessions::preview))
-        .route("/sessions/{id}/branch-diff", get(sessions::branch_diff))
         .route("/sessions/{id}/read", post(sessions::read))
         .route("/sessions/{id}/message", post(sessions::send_message))
         .route("/sessions/{id}/keep-alive", post(sessions::keep_alive))

@@ -191,15 +191,6 @@ pub async fn preview(
     ))
 }
 
-/// `GET /sessions/{id}/branch-diff` → `branch_diff` (text/plain).
-pub async fn branch_diff(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<String, ApiError> {
-    let id = parse_session_id(&id)?;
-    Ok(state.service.branch_diff(&id).await?)
-}
-
 /// `PATCH /sessions/{id}` saves edits (200 with optional base-retarget outcome),
 /// or performs a legacy single-setting operation (204).
 pub async fn patch(
@@ -310,7 +301,6 @@ mod tests {
                 axum::routing::delete(super::delete).patch(super::patch),
             )
             .route("/sessions/{id}/preview", get(super::preview))
-            .route("/sessions/{id}/branch-diff", get(super::branch_diff))
             .route("/sessions/{id}/read", post(super::read))
             .route("/sessions/unread", post(super::unread))
             .with_state(state)

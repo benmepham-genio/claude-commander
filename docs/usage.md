@@ -67,7 +67,7 @@ claude-commander --config /path/to/config.toml
 
 The session list has four views, cycled with `v`: three **list** views (grouped by project, by section, or by section with PR stacks) and the full-screen kanban **board** (see [Views](../README.md#views)). The project list is the default; `v` rotates project → sections → stacks → board → project, skipping the section views when no `[[sections]]` are configured, and the chosen view is remembered across restarts.
 
-The three list views pair the list with a **right-hand pane**, cycled with `Tab` (or `Shift-Tab` to go back) through three tabs: **Preview** (a live tail of the agent's pane), **Info** (the selected session's metadata, diffstat, PR details and stack chain — the same content the `i` modal shows, including `g` to generate an AI summary), and **Shell** (a live tail of its shell). `<` / `>` move the divider, and the width is remembered across restarts. A project row has no agent pane, so it cycles Shell ↔ Info and its Info tab describes the project — path, main branch, and any reason its background pull is blocked.
+The three list views pair the list with a **right-hand pane**, cycled with `Tab` (or `Shift-Tab` to go back) through three tabs: **Preview** (a live tail of the agent's pane), **Info** (the selected session's metadata, diffstat, PR details and stack chain — the same content the `i` modal shows), and **Shell** (a live tail of its shell). `<` / `>` move the divider, and the width is remembered across restarts. A project row has no agent pane, so it cycles Shell ↔ Info and its Info tab describes the project — path, main branch, and any reason its background pull is blocked.
 
 The pane is passive — keys always drive the list — so the two live captures render dimmed by default (`dim_unfocused_preview`); Info is left at full brightness, being static text rather than a tail. The mouse wheel over the pane scrolls its content rather than moving the selection. On a capture tab, scrolling away from the bottom stops the auto-follow and wheeling back to the bottom resumes it; Info stays anchored where you leave it.
 
@@ -147,22 +147,6 @@ from that checkout, while repository discovery and hosted clone use the optional
 configured GitLab hostname.
 
 Pre-flight is the same as cascade merge: no live agent may be `Working` or `WaitingForInput`, and worktrees must have no uncommitted changes. On the first `git push` failure (rejection, auth, non-fast-forward, etc.) the chain stops and the toast shows git's stderr — no "resume" command is needed since `git push` is idempotent, so fix the root cause and re-run **Push stack** to continue.
-
-## AI Summary
-
-The Info modal (`i`) can display an AI-generated summary of branch changes,
-powered by the Claude CLI. Press `g` (configurable) while the Info modal is
-open to generate a summary. Summaries are cached per-session — once generated, they
-display instantly when you revisit the session. Press `g` again to regenerate
-after making changes.
-
-Requires the `claude` CLI to be installed and authenticated. If unavailable,
-the summary section shows a placeholder instead.
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `ai_summary_enabled` | `true` | Set to `false` to disable AI summaries entirely |
-| `ai_summary_model` | `claude-haiku-4-5-20251001` | Claude model used for summaries (Haiku recommended for cost efficiency) |
 
 ## Reviewing & commenting on changes
 

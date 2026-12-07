@@ -63,7 +63,6 @@ pub struct ConfigSnapshot {
     pub commander_enabled: bool,
     pub conversation_enabled: bool,
     pub stt_enabled: bool,
-    pub ai_summary_enabled: bool,
     pub nix_develop: bool,
     pub rounded_borders: bool,
     /// Whether the user has configured any custom list sections.
@@ -81,7 +80,6 @@ impl ConfigSnapshot {
             commander_enabled: config.commander_enabled,
             conversation_enabled: config.conversation.enabled,
             stt_enabled: config.stt.enabled,
-            ai_summary_enabled: config.ai_summary_enabled,
             nix_develop: config.nix_develop,
             rounded_borders: config.rounded_borders,
             sections_configured: !config.sections.is_empty(),

@@ -1,5 +1,5 @@
 //! UI-triggered background fetches: preview/diff/shell data, the review-diff
-//! re-compose, enriched-PR info, and AI summaries.
+//! re-compose, and enriched-PR info.
 //!
 //! These are spawned in response to user actions (selection change, pane
 //! switch, hotkeys), never on a fixed tick, and they reach the data they need
@@ -19,8 +19,8 @@ const REMOTE_MARKS_POLL_EVERY: u64 = 5;
 
 impl App {
     /// Whether an Info surface is currently showing: the `i` modal, or the list
-    /// views' right-pane Info tab. The enriched-PR and AI-summary fetches feed
-    /// only those, so they are gated on this.
+    /// views' right-pane Info tab. The enriched-PR fetch feeds
+    /// only those, so it is gated on this.
     pub(super) fn is_info_open(&self) -> bool {
         matches!(self.ui_state.modal, Modal::Info { .. }) || self.is_info_tab_showing()
     }
@@ -218,7 +218,7 @@ impl App {
         });
     }
 
-    /// Spawn background fetches for Info modal data (enriched PR + AI summary).
+    /// Spawn the background fetch for Info modal data (the enriched PR).
     ///
     /// Gated on the Info modal being open (a no-op otherwise) and guarded
     /// against double-spawns: `update_selection` calls this, and it runs on
@@ -345,53 +345,6 @@ impl App {
             let _ = tx
                 .send(AppEvent::StateUpdate(StateUpdate::LfsPullFinished {
                     session_id,
-                }))
-                .await;
-        });
-    }
-
-    /// Spawn AI summary generation for the given session.
-    ///
-    /// Called from the `GenerateSummary` hotkey handler. Always generates
-    /// (unless already in flight or AI is disabled). The branch diff (committed
-    /// vs main + uncommitted) is computed by the backend and piped into Claude.
-    pub(super) fn spawn_ai_summary_if_needed(&mut self, session_id: SessionId) {
-        if !self.config.ai_summary_enabled {
-            return;
-        }
-
-        // Don't spawn if already in flight
-        if matches!(
-            self.ui_state.ai_summaries.get(&session_id),
-            Some(AiSummary::Loading)
-        ) {
-            return;
-        }
-
-        self.ui_state
-            .ai_summaries
-            .insert(session_id, AiSummary::Loading);
-
-        // Route to whichever backend owns the session; a remote backend serves
-        // the branch diff over the wire (GET /api/sessions/{id}/branch-diff).
-        let backend = self.backend_arc(self.backend_of_session(session_id));
-        let model = self.config.ai_summary_model.clone();
-        let tx = self.event_loop.sender();
-
-        tokio::spawn(async move {
-            let (result, new_hash) = match backend.branch_diff(session_id).await {
-                Ok(diff_text) => {
-                    let new_hash = diff_hash(&diff_text);
-                    (fetch_branch_summary(&diff_text, &model).await, new_hash)
-                }
-                Err(e) => (Err(e.to_string()), 0),
-            };
-
-            let _ = tx
-                .send(AppEvent::StateUpdate(StateUpdate::AiSummaryReady {
-                    session_id,
-                    result,
-                    diff_hash: new_hash,
                 }))
                 .await;
         });

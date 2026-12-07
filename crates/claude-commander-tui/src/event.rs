@@ -144,13 +144,6 @@ pub enum StateUpdate {
         code_host: claude_commander_protocol::hosting::CodeHost,
         info: Option<EnrichedPrInfo>,
     },
-    /// AI-generated branch summary ready
-    AiSummaryReady {
-        session_id: SessionId,
-        result: Result<String, String>,
-        /// Hash of the diff that was summarized (for cache keying)
-        diff_hash: u64,
-    },
     /// A backend's change-feed fired: a fresh workspace snapshot (and agent
     /// states) fetched off the render path, to fold into that backend's cached
     /// [`BackendView`](claude_commander_core::backend::BackendView). `backend_id` indexes the
@@ -514,8 +507,6 @@ pub enum UserCommand {
     ListPageDown,
     /// Open quick-switch session search modal
     QuickSwitch,
-    /// Generate AI summary for the current session (Info modal only)
-    GenerateSummary,
     /// Scan a directory for git repos and add them as projects
     ScanDirectory,
     /// Open the "Move to section" modal for the selected session.
@@ -644,7 +635,6 @@ impl UserCommand {
             UserCommand::ToggleConversationOverlay => Some("conversation.toggle"),
             UserCommand::ToggleVoiceInput => Some("stt.toggle_voice"),
             UserCommand::ToggleDictation => Some("stt.toggle_dictation"),
-            UserCommand::GenerateSummary => Some("ai_summary.generate"),
             UserCommand::ShowHelp => Some("ui.help"),
             UserCommand::ShowSettings => Some("ui.settings"),
             UserCommand::CopyServerToken => Some("server.copy_token"),
@@ -727,7 +717,6 @@ impl From<BindableAction> for UserCommand {
             BindableAction::ScrollDown => Self::ScrollDown,
             BindableAction::PageUp => Self::PageUp,
             BindableAction::PageDown => Self::PageDown,
-            BindableAction::GenerateSummary => Self::GenerateSummary,
             BindableAction::ScanDirectory => Self::ScanDirectory,
             BindableAction::MoveToSection => Self::MoveToSection,
             BindableAction::SetSessionBase => Self::SetSessionBase,

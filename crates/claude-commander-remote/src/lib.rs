@@ -22,7 +22,6 @@
 //! | `agent_states(fresh)` | `GET /api/agent-states?fresh=` |
 //! | `session_detail(q, lines)` | `GET /api/sessions/{q}/detail?lines=` (404 → `None`; 409 for an ambiguous `q` → `InvalidRequest` naming the candidates) |
 //! | `preview(Session)` / `preview(Project)` | `GET /api/sessions/{id}/preview?lines=` / `GET /api/projects/{id}/preview` |
-//! | `branch_diff` | `GET /api/sessions/{id}/branch-diff` (text) |
 //! | `list_branches` | `GET /api/projects/{id}/branches?fetch=` |
 //! | `create_options` | `GET /api/create-options` |
 //! | `pending_comment_sessions` | `GET /api/comments/pending` |

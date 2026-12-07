@@ -272,13 +272,6 @@ impl CommanderBackend for RemoteBackend {
             .map_err(into_backend_error)
     }
 
-    async fn branch_diff(&self, id: SessionId) -> BResult<String> {
-        self.client
-            .branch_diff(id)
-            .await
-            .map_err(into_backend_error)
-    }
-
     async fn list_branches(&self, project: ProjectId, fetch: bool) -> BResult<Vec<BranchInfo>> {
         self.client
             .list_branches(project, fetch)

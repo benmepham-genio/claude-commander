@@ -80,11 +80,10 @@ fn classify_help_key(
 }
 
 /// Outcome of interpreting a key inside the Info modal: either a shared
-/// scroll/close action, the Info-only summary trigger, or ignored.
+/// scroll/close action, or ignored.
 #[derive(Debug, PartialEq, Eq)]
 enum InfoKey {
     Scroll(ScrollAction),
-    GenerateSummary,
     Ignore,
 }
 
@@ -92,8 +91,7 @@ enum InfoKey {
 /// can be unit-tested without constructing an `App`.
 ///
 /// Unlike the Help modal, `j`/`k` scroll here (the board's navigation bindings
-/// don't apply while the modal is open); `g` triggers AI-summary generation and
-/// `Esc`/`q`/`i` all close.
+/// don't apply while the modal is open), and `Esc`/`q`/`i` all close.
 fn classify_info_key(key: &crossterm::event::KeyEvent) -> InfoKey {
     use crossterm::event::KeyCode;
 
@@ -107,7 +105,6 @@ fn classify_info_key(key: &crossterm::event::KeyEvent) -> InfoKey {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') => {
             InfoKey::Scroll(ScrollAction::Close)
         }
-        KeyCode::Char('g') => InfoKey::GenerateSummary,
         _ => InfoKey::Ignore,
     }
 }
@@ -1016,11 +1013,6 @@ impl App {
                 InfoKey::Scroll(action) => {
                     if apply_scroll_action(scroll, action) {
                         self.ui_state.modal = Modal::None;
-                    }
-                }
-                InfoKey::GenerateSummary => {
-                    if let Some(session_id) = self.ui_state.selected_session_id.map(|r| r.id) {
-                        self.spawn_ai_summary_if_needed(session_id);
                     }
                 }
                 InfoKey::Ignore => {}
@@ -1965,13 +1957,6 @@ impl App {
             UserCommand::PageDown => self.nav_last(),
             UserCommand::ScrollUp => self.nav_up(),
             UserCommand::ScrollDown => self.nav_down(),
-            UserCommand::GenerateSummary => {
-                // The summary surfaces in the Info modal, but generation is safe
-                // to trigger for the selected session regardless.
-                if let Some(session_id) = self.ui_state.selected_session_id.map(|r| r.id) {
-                    self.spawn_ai_summary_if_needed(session_id);
-                }
-            }
             // Right-pane commands are list-view only — the board is full-screen
             // and draws no right pane, so they would have nothing to act on.
             UserCommand::TogglePane | UserCommand::TogglePaneReverse
@@ -1985,8 +1970,8 @@ impl App {
                 // No explicit clear here: `render_right_pane` resets the pane
                 // whenever the effective view changes, which covers this and the
                 // selection-driven swaps a key handler can't see.
-                // Landing on Info needs the enriched-PR / summary fetches that
-                // only run while an Info surface is showing.
+                // Landing on Info needs the enriched-PR fetch that only runs
+                // while an Info surface is showing.
                 self.spawn_info_fetch();
                 self.spawn_preview_update();
             }
@@ -2286,11 +2271,9 @@ mod tests {
     }
 
     #[test]
-    fn info_g_generates_summary_and_others_ignored() {
-        assert_eq!(
-            classify_info_key(&key(KeyCode::Char('g'))),
-            InfoKey::GenerateSummary
-        );
+    fn info_g_and_others_ignored() {
+        // `g` used to generate an AI summary; that feature is gone.
+        assert_eq!(classify_info_key(&key(KeyCode::Char('g'))), InfoKey::Ignore);
         assert_eq!(classify_info_key(&key(KeyCode::Char('x'))), InfoKey::Ignore);
         // Enter does not close the Info modal (distinct from Help).
         assert_eq!(classify_info_key(&key(KeyCode::Enter)), InfoKey::Ignore);

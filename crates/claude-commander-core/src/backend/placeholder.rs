@@ -111,10 +111,6 @@ impl CommanderBackend for PlaceholderBackend {
         self.unavailable()
     }
 
-    async fn branch_diff(&self, _id: SessionId) -> BResult<String> {
-        self.unavailable()
-    }
-
     async fn list_branches(&self, _project: ProjectId, _fetch: bool) -> BResult<Vec<BranchInfo>> {
         self.unavailable()
     }

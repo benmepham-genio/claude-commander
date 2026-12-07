@@ -588,10 +588,6 @@ impl CommanderBackend for MockBackend {
             .ok_or(BackendError::NotFound)
     }
 
-    async fn branch_diff(&self, _id: SessionId) -> BResult<String> {
-        self.unimpl()
-    }
-
     async fn list_branches(&self, _project: ProjectId, _fetch: bool) -> BResult<Vec<BranchInfo>> {
         self.guard()?;
         Ok(self.branches.lock().unwrap().clone())

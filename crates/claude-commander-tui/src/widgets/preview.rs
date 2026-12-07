@@ -488,7 +488,7 @@ mod tests {
     /// Regression: `scroll_down` re-enables follow on reaching the bottom, which
     /// is right for a live capture but wrong for the Info tab — one wheel to the
     /// end would silently re-arm follow, and the next content growth (an
-    /// enriched PR or AI summary arriving) or the next session selected would
+    /// enriched PR arriving) or the next session selected would
     /// render pinned to the bottom, hiding the title and status.
     #[test]
     fn anchored_state_never_re_enables_follow() {

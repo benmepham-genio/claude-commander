@@ -59,7 +59,6 @@ pub enum ToggleKey {
     RoundedBorders,
     DimUnfocusedPreview,
     PrecomputeReviewCaches,
-    AiSummaryEnabled,
     CommanderEnabled,
     TelemetryEnabled,
     // Voice
@@ -96,7 +95,6 @@ pub enum GeneralKey {
     UiRefreshFps,
     MaxConcurrentTmux,
     SessionNumberDebounceMs,
-    AiSummaryModel,
     CommanderProgram,
     CommanderDir,
 }

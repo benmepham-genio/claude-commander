@@ -243,10 +243,6 @@ impl CommanderBackend for LocalBackend {
         Ok(self.service.preview_part(target, part).await?)
     }
 
-    async fn branch_diff(&self, id: SessionId) -> BResult<String> {
-        Ok(self.service.branch_diff(&id).await?)
-    }
-
     async fn projects_and_sessions(
         &self,
     ) -> BResult<(

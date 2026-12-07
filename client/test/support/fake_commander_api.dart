@@ -394,15 +394,6 @@ class FakeCommanderApi implements CommanderApi {
   }
 
   @override
-  Future<String> branchDiff({
-    required String handle,
-    required String id,
-  }) async {
-    _record('branchDiff', {'id': id});
-    return previewResponse.diffText;
-  }
-
-  @override
   Future<List<BranchInfo>> listBranches({
     required String handle,
     required String projectId,

@@ -24,7 +24,6 @@ pub mod lfs;
 mod pr;
 mod review_diff;
 mod spawn;
-mod summary;
 mod worktree;
 mod worktree_include;
 
@@ -37,5 +36,4 @@ pub use github::*;
 pub use pr::*;
 pub use review_diff::*;
 pub use spawn::*;
-pub use summary::*;
 pub use worktree::*;

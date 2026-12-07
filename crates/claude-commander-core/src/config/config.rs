@@ -308,12 +308,6 @@ pub struct Config {
     /// Debounce delay in ms when typing multi-digit session numbers
     pub session_number_debounce_ms: u64,
 
-    /// Enable AI-generated branch summaries in the Info modal
-    pub ai_summary_enabled: bool,
-
-    /// Claude model to use for AI summaries (Haiku recommended for cost efficiency)
-    pub ai_summary_model: String,
-
     /// Enable debug logging
     pub debug: bool,
 
@@ -662,8 +656,6 @@ impl Default for Config {
             dim_unfocused_opacity: default_dim_opacity(),
             leader_key: " ".to_string(),
             session_number_debounce_ms: 250,
-            ai_summary_enabled: true,
-            ai_summary_model: "claude-haiku-4-5-20251001".to_string(),
             debug: false,
             log_file: None,
             keybindings: KeyBindings::default(),
@@ -1208,6 +1200,28 @@ fn parse_key_code(s: &str) -> KeyCode {
 #[cfg(test)]
 mod tests {
     use crate::config::ServerConfig;
+
+    /// The AI-summary feature was removed. A `config.toml` that still sets its
+    /// keys must load (they are ignored), and the next save must not write
+    /// them back.
+    #[test]
+    fn legacy_ai_summary_keys_load_and_are_not_reserialized() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "ai_summary_enabled = false\nai_summary_model = \"some-model\"\nleader_key = \"f1\"\n",
+        )
+        .unwrap();
+        let config = super::Config::load_from_path(&path).unwrap();
+        assert_eq!(config.leader_key, "f1");
+        let reserialized = toml::to_string(&config).unwrap();
+        assert!(
+            !reserialized.contains("ai_summary"),
+            "removed keys must not be persisted: {reserialized}"
+        );
+    }
+
     #[test]
     fn with_secrets_redacted_clears_every_credential_field() {
         let c = Config {
@@ -1696,8 +1710,6 @@ command = "codex"
         assert!(config.resume_session);
         assert_eq!(config.state_sync_interval_ms, 2000);
         assert_eq!(config.agent_state_poll_interval_ms, 3000);
-        assert!(config.ai_summary_enabled);
-        assert_eq!(config.ai_summary_model, "claude-haiku-4-5-20251001");
         assert!(!config.show_session_program);
         // Hide empty sections is on by default.
         assert!(config.hide_empty_sections);
