@@ -51,7 +51,7 @@ yay -S claude-commander
 ### Prebuilt binaries
 
 Every commit to `main` that passes CI is built for Linux (x86_64, aarch64) and
-macOS (Apple silicon) and published as the [`main-build` prerelease](https://github.com/sizeak/claude-commander/releases/tag/main-build).
+macOS (Apple silicon) and published as the [`main-build` prerelease](https://github.com/benmepham-genio/claude-commander/releases/tag/main-build).
 Each archive holds `claude-commander` and `claude-commander-server`. These are
 builds of `main`, not releases. Each tagged release carries the same archives,
 built from the tag.
@@ -70,6 +70,30 @@ built from the tag.
 - On macOS the binaries are unsigned: run
   `xattr -d com.apple.quarantine claude-commander claude-commander-server`
   after extracting.
+
+### mise
+
+[mise](https://mise.jdx.dev) installs the prebuilt binaries with its `github:`
+backend. Add to `mise.toml`:
+
+```toml
+[tools."github:benmepham-genio/claude-commander"]
+version = "latest"         # latest v* release
+# version = "main-build"   # or the main-build prerelease
+# prerelease = true        # needed for main-build
+
+# Linux without voice (the -novoice archives):
+# [tools."github:benmepham-genio/claude-commander".platforms]
+# linux-x64 = { asset_pattern = "*-x86_64-unknown-linux-gnu-novoice.tar.gz" }
+# linux-arm64 = { asset_pattern = "*-aarch64-unknown-linux-gnu-novoice.tar.gz" }
+```
+
+- mise puts `claude-commander` and `claude-commander-server` on `PATH`.
+- Keep the architecture in `asset_pattern`. A pattern replaces mise's
+  platform matching, so `*-novoice.tar.gz` gives arm64 the x86_64 archive.
+- `main-build` keeps the same name for every build, so `mise up` does not
+  update it. Run `mise install -f`. A `mise.lock` pins the old asset URL,
+  which the next build deletes, so run `mise lock` again first.
 
 ### Cargo
 
